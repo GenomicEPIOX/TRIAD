@@ -1,0 +1,379 @@
+#!/usr/bin/env Rscript
+# Standalone eQTL vs disease coloc/HEIDI/MR (TWAS-style) - no pQTL/protein
+# layer at all. The counterpart to run_triangulation.R's eqtl<->outcome pair,
+# but usable genome-wide (any gene GTEx tested in a tissue, not just the
+# ~2940 UKB-PPP proteins) since prepare_eqtl_disease_inputs.py's candidates
+# come from find_eqtl_overlaps.py's TSS-based proximity search, not the
+# protein table.
+#
+# Self-contained (same rationale as every other *_coloc.R script here): the
+# coloc/HEIDI math is a copy of the same validated implementation.
+#
+# Usage:
+#   env PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin" \
+#     Rscript run_eqtl_disease_coloc.R --input-dir db/eqtl_disease_inputs/my_trait_Whole_Blood \
+#       --tissue Whole_Blood --outcome-name "My Trait" --outcome-id MY_TRAIT
+
+suppressMessages({
+  library(coloc)
+  library(TwoSampleMR)
+  library(ieugwasr)
+  library(data.table)
+  library(ggplot2)
+  library(CompQuadForm)
+})
+
+parse_args <- function() {
+  raw <- commandArgs(trailingOnly = TRUE)
+  a <- list(outcome_name = "Outcome", outcome_id = NULL, results_dir = NULL,
+            coloc_pp4_cut = 0.8, clump_r2 = 0.001, clump_kb = 1000,
+            outcome_type = "quant", outcome_case_fraction = NULL,
+            shard_index = "1", shard_count = "1")
+  i <- 1
+  while (i <= length(raw)) {
+    key <- sub("^--", "", raw[i]); key <- gsub("-", "_", key)
+    a[[key]] <- raw[i + 1]; i <- i + 2
+  }
+  if (is.null(a$input_dir)) stop("--input-dir is required (output of prepare_eqtl_disease_inputs.py)")
+  if (is.null(a$tissue)) stop("--tissue is required")
+  if (is.null(a$outcome_id)) a$outcome_id <- toupper(gsub("[^A-Za-z0-9]+", "_", a$outcome_name))
+  if (is.null(a$results_dir)) a$results_dir <- file.path("/Volumes/Elements/protein_PPP/db/results", basename(a$input_dir))
+  a$coloc_pp4_cut <- as.numeric(a$coloc_pp4_cut)
+  a$clump_r2 <- as.numeric(a$clump_r2); a$clump_kb <- as.numeric(a$clump_kb)
+  if (!a$outcome_type %in% c("quant", "cc")) stop("--outcome-type must be 'quant' or 'cc'")
+  if (a$outcome_type == "cc" && is.null(a$outcome_case_fraction))
+    stop("--outcome-type cc requires --outcome-case-fraction")
+  if (!is.null(a$outcome_case_fraction)) a$outcome_case_fraction <- as.numeric(a$outcome_case_fraction)
+  a$shard_index <- as.integer(a$shard_index); a$shard_count <- as.integer(a$shard_count)
+  if (a$shard_index < 1 || a$shard_index > a$shard_count) stop("--shard-index must be between 1 and --shard-count")
+  a
+}
+args <- parse_args()
+
+INPUT_DIR <- args$input_dir
+RESULTS_DIR <- args$results_dir
+PLOTS_DIR <- file.path(RESULTS_DIR, "plots")
+TISSUE <- args$tissue
+OUTCOME_NAME <- args$outcome_name
+OUTCOME_ID <- args$outcome_id
+OUTCOME_TYPE <- args$outcome_type
+OUTCOME_S <- args$outcome_case_fraction
+GWS_LOG10P <- -log10(5e-8)
+COLOC_PP4_CUT <- args$coloc_pp4_cut
+CLUMP_R2 <- args$clump_r2; CLUMP_KB <- args$clump_kb
+LD_BFILE <- "/Volumes/Elements/protein_PPP/ld_reference/EUR"
+PLINK_BIN <- genetics.binaRies::get_plink_binary()
+HEIDI_R2_MIN <- 0.05; HEIDI_R2_MAX <- 0.90
+HEIDI_MAX_SNP <- 20; HEIDI_MIN_SNP <- 3
+
+cat(sprintf("input:  %s\noutput: %s\ntissue: %s\noutcome: %s (%s), type=%s%s\n\n",
+            INPUT_DIR, RESULTS_DIR, TISSUE, OUTCOME_NAME, OUTCOME_ID, OUTCOME_TYPE,
+            if (OUTCOME_TYPE == "cc") sprintf(" (case fraction=%.4f)", OUTCOME_S) else ""))
+dir.create(RESULTS_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(PLOTS_DIR, showWarnings = FALSE, recursive = TRUE)
+
+manifest <- fread(file.path(INPUT_DIR, "_manifest.csv"))
+if (nrow(manifest) == 0) stop("_manifest.csv is empty - nothing to run")
+N_TOTAL_GENES <- nrow(manifest)
+SHARD_INDEX <- args$shard_index; SHARD_COUNT <- args$shard_count
+if (SHARD_COUNT > 1) {
+  manifest <- manifest[seq(SHARD_INDEX, N_TOTAL_GENES, by = SHARD_COUNT), ]
+  cat(sprintf("Shard %d/%d: %d of %d genes\n", SHARD_INDEX, SHARD_COUNT, nrow(manifest), N_TOTAL_GENES))
+}
+
+# --- coloc ------------------------------------------------------------------
+run_coloc <- function(d) {
+  d1 <- list(beta = d$beta_eqtl, varbeta = d$se_eqtl^2, N = d$n_eqtl[1],
+             MAF = pmin(d$maf_eqtl, 1 - d$maf_eqtl), type = "quant", snp = d$rsid)
+  d2 <- list(beta = d$beta_outcome, varbeta = d$se_outcome^2, N = d$n_outcome[1],
+             MAF = pmin(d$eaf_outcome, 1 - d$eaf_outcome), type = OUTCOME_TYPE, snp = d$rsid)
+  if (OUTCOME_TYPE == "cc") d2$s <- OUTCOME_S
+  res <- coloc.abf(dataset1 = d1, dataset2 = d2)
+  as.list(res$summary)
+}
+
+# --- HEIDI (identical math to the other *_coloc.R scripts here) ------------
+bxy_stats <- function(beta1, se1, beta2, se2) {
+  bxy <- beta2 / beta1
+  var_bxy <- (se2^2 / beta1^2) + (beta2^2 * se1^2 / beta1^4)
+  data.frame(bxy = bxy, se_bxy = sqrt(pmax(var_bxy, 0)))
+}
+
+get_ld_matrix <- function(rsids, effect_allele, other_allele) {
+  tmp <- tempfile()
+  writeLines(unique(rsids), paste0(tmp, ".snplist"))
+  suppressWarnings(system2(PLINK_BIN,
+    c("--bfile", LD_BFILE, "--extract", paste0(tmp, ".snplist"),
+      "--r", "square", "--make-just-bim", "--out", tmp), stdout = FALSE, stderr = FALSE))
+  bim_path <- paste0(tmp, ".bim"); ld_path <- paste0(tmp, ".ld")
+  on.exit(unlink(paste0(tmp, c(".snplist", ".bim", ".ld", ".fam", ".log", ".nosex"))), add = TRUE)
+  if (!file.exists(bim_path) || !file.exists(ld_path)) return(NULL)
+  bim <- fread(bim_path, header = FALSE, col.names = c("chr", "rsid", "cm", "pos", "a1", "a2"))
+  if (anyDuplicated(bim$rsid)) bim <- bim[!duplicated(bim$rsid), ]
+  R <- as.matrix(fread(ld_path, header = FALSE))
+  R <- R[seq_len(nrow(bim)), seq_len(nrow(bim)), drop = FALSE]
+  if (nrow(bim) < 2) return(NULL)
+  idx <- match(bim$rsid, rsids); ea <- effect_allele[idx]; oa <- other_allele[idx]
+  sign_mult <- ifelse(bim$a1 == ea, 1, ifelse(bim$a1 == oa, -1, NA))
+  usable <- !is.na(sign_mult)
+  if (sum(usable) < 2) return(NULL)
+  bim <- bim[usable, ]; sign_mult <- sign_mult[usable]; R <- R[usable, usable, drop = FALSE]
+  R_aligned <- sweep(sweep(R, 1, sign_mult, "*"), 2, sign_mult, "*")
+  diag(R_aligned) <- 1
+  list(rsid = bim$rsid, R = R_aligned)
+}
+
+run_heidi <- function(d, lead_rsid) {
+  empty <- list(pvalue = NA_real_, nsnp = NA_integer_, plot_data = NULL)
+  top_row <- d[d$rsid == lead_rsid, ][1, ]
+  if (is.na(top_row$rsid[1])) return(empty)
+  pool <- d[d$rsid != lead_rsid & !is.na(d$beta_eqtl) & !is.na(d$beta_outcome) &
+              !is.na(d$effect_allele) & !is.na(d$other_allele), ]
+  if (nrow(pool) < HEIDI_MIN_SNP - 1) return(empty)
+  all_rsids <- c(lead_rsid, pool$rsid)
+  ld0 <- get_ld_matrix(all_rsids, c(top_row$effect_allele, pool$effect_allele),
+                        c(top_row$other_allele, pool$other_allele))
+  if (is.null(ld0) || !(lead_rsid %in% ld0$rsid)) return(empty)
+  top_i0 <- which(ld0$rsid == lead_rsid); r2_top <- ld0$R[top_i0, ]^2
+  eligible <- ld0$rsid[ld0$rsid != lead_rsid & r2_top >= HEIDI_R2_MIN & r2_top <= HEIDI_R2_MAX]
+  if (length(eligible) < HEIDI_MIN_SNP - 1) return(empty)
+  elig_d <- pool[pool$rsid %in% eligible, ]; elig_d <- elig_d[order(-elig_d$log10p_eqtl), ]
+  keep_rsids <- head(elig_d$rsid, HEIDI_MAX_SNP - 1)
+  final_rsids <- c(lead_rsid, keep_rsids); final_d <- d[match(final_rsids, d$rsid), ]
+  ldF <- get_ld_matrix(final_rsids, final_d$effect_allele, final_d$other_allele)
+  if (is.null(ldF) || sum(ldF$rsid == lead_rsid) != 1) return(empty)
+  final_d <- final_d[match(ldF$rsid, final_d$rsid), ]
+  if (nrow(final_d) < HEIDI_MIN_SNP) return(empty)
+  bxy <- bxy_stats(final_d$beta_eqtl, final_d$se_eqtl, final_d$beta_outcome, final_d$se_outcome)
+  top_i <- which(ldF$rsid == lead_rsid); other_i <- setdiff(seq_len(nrow(final_d)), top_i)
+  d_i <- bxy$bxy[other_i] - bxy$bxy[top_i]
+  var_top <- bxy$se_bxy[top_i]^2; var_i <- bxy$se_bxy[other_i]^2
+  r_i_top <- ldF$R[other_i, top_i]
+  var_d <- var_i + var_top - 2 * r_i_top * bxy$se_bxy[other_i] * bxy$se_bxy[top_i]
+  ok <- is.finite(var_d) & var_d > 0
+  if (sum(ok) < HEIDI_MIN_SNP - 1) return(empty)
+  d_i <- d_i[ok]; other_i <- other_i[ok]; var_d <- var_d[ok]
+  z <- d_i / sqrt(var_d); m <- length(z)
+  Sigma <- diag(m)
+  if (m >= 2) {
+    for (a in 1:(m - 1)) for (b in (a + 1):m) {
+      ia <- other_i[a]; ib <- other_i[b]
+      cov_ab <- ldF$R[ia, ib] * bxy$se_bxy[ia] * bxy$se_bxy[ib] -
+        ldF$R[ia, top_i] * bxy$se_bxy[ia] * bxy$se_bxy[top_i] -
+        ldF$R[ib, top_i] * bxy$se_bxy[ib] * bxy$se_bxy[top_i] + var_top
+      corr_ab <- cov_ab / sqrt(var_d[a] * var_d[b])
+      Sigma[a, b] <- Sigma[b, a] <- max(min(corr_ab, 1), -1)
+    }
+  }
+  T_stat <- sum(z^2)
+  eig <- eigen(Sigma, only.values = TRUE, symmetric = TRUE)$values
+  eig[eig < 1e-8] <- 0
+  pvalue <- tryCatch({
+    p <- CompQuadForm::davies(T_stat, eig)$Qq
+    if (p <= 0) p <- 1e-300; if (p > 1) p <- 1; p
+  }, error = function(e) NA_real_)
+  plot_data <- data.frame(rsid = ldF$rsid, r2_with_top = ldF$R[, top_i]^2,
+                           bxy = bxy$bxy, se_bxy = bxy$se_bxy, is_top = ldF$rsid == lead_rsid)
+  list(pvalue = pvalue, nsnp = nrow(final_d), plot_data = plot_data)
+}
+
+plot_heidi <- function(heidi_res, gene_id, symbol) {
+  pd <- heidi_res$plot_data
+  if (is.null(pd) || nrow(pd) == 0) return(invisible(NULL))
+  verdict <- if (is.na(heidi_res$pvalue)) "" else if (heidi_res$pvalue < 0.01) " - FAIL" else " - PASS"
+  p <- ggplot(pd, aes(x = r2_with_top, y = bxy)) +
+    geom_errorbar(aes(ymin = bxy - 1.96 * se_bxy, ymax = bxy + 1.96 * se_bxy), width = 0.02, color = "grey50") +
+    geom_point(aes(color = is_top), size = 3) +
+    scale_color_manual(values = c(`FALSE` = "black", `TRUE` = "red"), guide = "none") +
+    labs(x = expression(LD ~ r^2 ~ "to lead"), y = "SMR-style ratio (outcome/eQTL)",
+         title = paste0(symbol, ": ", TISSUE, " eQTL vs ", OUTCOME_NAME, " HEIDI"),
+         subtitle = sprintf("p = %s (n=%d SNPs)%s",
+                             if (is.na(heidi_res$pvalue)) "NA" else formatC(heidi_res$pvalue, format = "g", digits = 3),
+                             heidi_res$nsnp, verdict)) +
+    theme_bw()
+  ggsave(file.path(PLOTS_DIR, paste0(gene_id, "_heidi_plot.png")), p, width = 5.5, height = 4.5, dpi = 300)
+}
+
+# --- MR (TWAS-style: eQTL instruments -> disease) ---------------------------
+clump_instruments <- function(d) {
+  gws <- d[d$log10p_eqtl >= GWS_LOG10P, ]
+  if (nrow(gws) <= 1) return(gws)
+  cd <- data.frame(rsid = gws$rsid, pval = 10^(-gws$log10p_eqtl))
+  kept <- tryCatch({
+    ieugwasr::ld_clump(cd, clump_kb = CLUMP_KB, clump_r2 = CLUMP_R2, plink_bin = PLINK_BIN, bfile = LD_BFILE)
+  }, error = function(e) { message("  ld_clump failed (", e$message, "); keeping single top SNP"); NULL })
+  if (is.null(kept)) gws[which.max(gws$log10p_eqtl), ] else gws[gws$rsid %in% kept$rsid, ]
+}
+
+run_mr <- function(d, instruments, gene_id, symbol) {
+  if (nrow(instruments) == 0) return(NULL)
+  exp_dat <- data.frame(
+    SNP = instruments$rsid, beta.exposure = instruments$beta_eqtl, se.exposure = instruments$se_eqtl,
+    effect_allele.exposure = instruments$effect_allele, other_allele.exposure = instruments$other_allele,
+    eaf.exposure = instruments$maf_eqtl, pval.exposure = 10^(-instruments$log10p_eqtl),
+    exposure = paste0(symbol, " (", TISSUE, " eQTL)"), id.exposure = gene_id
+  )
+  out_dat <- data.frame(
+    SNP = instruments$rsid, beta.outcome = instruments$beta_outcome, se.outcome = instruments$se_outcome,
+    effect_allele.outcome = instruments$effect_allele, other_allele.outcome = instruments$other_allele,
+    eaf.outcome = instruments$eaf_outcome, pval.outcome = instruments$pval_outcome,
+    outcome = OUTCOME_NAME, id.outcome = OUTCOME_ID
+  )
+  harm <- harmonise_data(exp_dat, out_dat, action = 1)
+  methods <- if (nrow(harm) == 1) "mr_wald_ratio"
+             else if (nrow(harm) == 2) "mr_ivw"
+             else c("mr_ivw", "mr_egger_regression", "mr_weighted_median")
+  res <- mr(harm, method_list = methods)
+  list(harm = harm, res = res)
+}
+
+# --- Z x Z plot (same design as run_triangulation.R's plot_zz_pair) --------
+plot_zz <- function(d, gene_id, symbol) {
+  geno_sd <- function(af) sqrt(2 * af * (1 - af))
+  z1 <- d$beta_eqtl * geno_sd(d$maf_eqtl)
+  z2 <- d$beta_outcome * geno_sd(d$eaf_outcome)
+  sig1 <- d$log10p_eqtl >= GWS_LOG10P; sig2 <- d$log10p_outcome >= GWS_LOG10P
+  both <- sig1 & sig2
+  l1 <- paste0(TISSUE, " eQTL"); l2 <- OUTCOME_NAME
+  cat_ <- factor(ifelse(both, "both GW-sig", ifelse(sig1, paste0(l1, "-sig only"),
+                 ifelse(sig2, paste0(l2, "-sig only"), "neither GW-sig"))),
+                 levels = c("neither GW-sig", paste0(l1, "-sig only"), paste0(l2, "-sig only"), "both GW-sig"))
+  pdz <- data.frame(z1 = z1, z2 = z2, cat_ = cat_)
+  lvls <- levels(cat_)
+  p <- ggplot(pdz, aes(z1, z2)) +
+    geom_point(aes(color = cat_, size = cat_, alpha = cat_)) +
+    scale_color_manual(values = setNames(c("#999999", "#4C72B0", "#DD8452", "#C44E52"), lvls), name = NULL) +
+    scale_size_manual(values = setNames(c(1.0, 1.2, 1.2, 1.8), lvls), guide = "none") +
+    scale_alpha_manual(values = setNames(c(0.35, 0.6, 0.6, 0.9), lvls), guide = "none") +
+    geom_hline(yintercept = 0, linewidth = 0.3) + geom_vline(xintercept = 0, linewidth = 0.3) +
+    labs(x = paste0("z = beta x genotype SD  (", l1, ")"), y = paste0("z = beta x genotype SD  (", l2, ")"),
+         title = paste0(symbol, ": ", l1, " vs ", l2, " per-SNP standardized effect")) +
+    theme_bw() + theme(legend.position = "bottom")
+  ggsave(file.path(PLOTS_DIR, paste0(gene_id, "_zz_plot.png")), p, width = 5.5, height = 5, dpi = 300)
+}
+
+# --- regional plot, LD-colored (single-SNP-vs-all PLINK --r2, not the full
+# pairwise matrix HEIDI needs - see run_coloc_mr.R's identical rationale) --
+get_ld_r2_to_lead <- function(rsids, lead_rsid) {
+  tmp <- tempfile()
+  writeLines(unique(c(lead_rsid, rsids)), paste0(tmp, ".snplist"))
+  suppressWarnings(system2(PLINK_BIN,
+    c("--bfile", LD_BFILE, "--extract", paste0(tmp, ".snplist"),
+      "--r2", "--ld-snp", lead_rsid, "--ld-window-kb", "5000",
+      "--ld-window", "999999", "--ld-window-r2", "0", "--out", tmp), stdout = FALSE, stderr = FALSE))
+  ld_path <- paste0(tmp, ".ld")
+  on.exit(unlink(paste0(tmp, c(".snplist", ".ld", ".log", ".nosex"))), add = TRUE)
+  if (!file.exists(ld_path)) return(NULL)
+  ld <- fread(ld_path)
+  if (nrow(ld) == 0) return(NULL)
+  data.frame(rsid = ld$SNP_B, r2 = ld$R2)
+}
+LD_COLORS <- c("<0.2" = "#0000CC", "0.2-0.4" = "#87CEEB", "0.4-0.6" = "#00CC00",
+                "0.6-0.8" = "#FFA500", ">0.8" = "#FF0000", "no data" = "grey70")
+ld_color_bin <- function(r2) {
+  bin <- cut(r2, breaks = c(-Inf, 0.2, 0.4, 0.6, 0.8, Inf),
+             labels = c("<0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", ">0.8"))
+  bin <- as.character(bin); bin[is.na(bin)] <- "no data"
+  factor(bin, levels = names(LD_COLORS))
+}
+
+plot_regional <- function(d, gene_id, symbol, lead_pos, lead_rsid) {
+  ld <- tryCatch(get_ld_r2_to_lead(d$rsid, lead_rsid), error = function(e) NULL)
+  long <- rbind(
+    data.frame(rsid = d$rsid, pos38 = d$pos38, log10p = d$log10p_eqtl, track = paste0(symbol, " (", TISSUE, " eQTL)")),
+    data.frame(rsid = d$rsid, pos38 = d$pos38, log10p = d$log10p_outcome, track = OUTCOME_NAME)
+  )
+  long$is_sentinel <- long$pos38 == lead_pos
+  long <- if (!is.null(ld)) merge(long, ld, by = "rsid", all.x = TRUE) else transform(long, r2 = NA_real_)
+  long$ld_bin <- ld_color_bin(long$r2)
+  p <- ggplot(long, aes(pos38, log10p)) +
+    geom_point(data = subset(long, !is_sentinel), aes(color = ld_bin), alpha = 0.75, size = 1.0) +
+    geom_point(data = subset(long, is_sentinel), color = "purple", size = 2.8, shape = 18) +
+    scale_color_manual(values = LD_COLORS, name = expression(LD ~ r^2 ~ "to lead"), drop = FALSE) +
+    geom_hline(yintercept = GWS_LOG10P, linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = lead_pos, linetype = "dotted", color = "purple") +
+    facet_wrap(~track, ncol = 1, scales = "free_y") +
+    labs(x = "hg38 position", y = expression(-log[10](p)),
+         title = paste0(symbol, ": ", TISSUE, " eQTL vs ", OUTCOME_NAME)) +
+    theme_bw() + theme(legend.position = "bottom")
+  ggsave(file.path(PLOTS_DIR, paste0(gene_id, "_regional.png")), p, width = 7, height = 6.5, dpi = 300)
+}
+
+coloc_rows <- list(); heidi_rows <- list(); mr_rows <- list()
+
+for (i in seq_len(nrow(manifest))) {
+  gene_id <- manifest$gene_id[i]; symbol <- manifest$hgnc_symbol[i]
+  safe_id <- gsub("[^A-Za-z0-9]+", "_", paste0(symbol, "_", gene_id))
+  d <- fread(manifest$path[i])
+  cat(sprintf("[%d/%d] %s (%s): %d variants\n", i, nrow(manifest), symbol, gene_id, nrow(d)))
+
+  cres <- tryCatch(run_coloc(d), error = function(e) { message("  coloc failed: ", e$message); NULL })
+  if (!is.null(cres)) coloc_rows[[length(coloc_rows) + 1]] <- c(gene_id = gene_id, hgnc_symbol = symbol, tissue = TISSUE, cres)
+
+  lead_pos <- d$pos38[which.max(d$log10p_eqtl)]; lead_rsid <- d$rsid[which.max(d$log10p_eqtl)]
+  has_evidence <- max(d$log10p_eqtl, na.rm = TRUE) >= GWS_LOG10P || max(d$log10p_outcome, na.rm = TRUE) >= GWS_LOG10P
+  if (has_evidence) plot_regional(d, safe_id, symbol, lead_pos, lead_rsid)
+
+  heidi_res <- tryCatch(run_heidi(d, lead_rsid), error = function(e) {
+    message("  HEIDI failed: ", e$message); list(pvalue = NA_real_, nsnp = NA_integer_, plot_data = NULL) })
+  if (has_evidence) plot_heidi(heidi_res, safe_id, symbol)
+  heidi_rows[[length(heidi_rows) + 1]] <- data.frame(gene_id = gene_id, hgnc_symbol = symbol, tissue = TISSUE,
+                                                       heidi_pvalue = heidi_res$pvalue, heidi_nsnp = heidi_res$nsnp)
+
+  instruments <- clump_instruments(d)
+  mrres <- tryCatch(run_mr(d, instruments, gene_id, symbol), error = function(e) { message("  MR failed: ", e$message); NULL })
+  if (!is.null(mrres) && nrow(mrres$res) > 0) {
+    mrres$res$hgnc_symbol <- symbol
+    mr_rows[[length(mr_rows) + 1]] <- mrres$res
+    if (has_evidence && nrow(mrres$harm) >= 2) {
+      p <- mr_scatter_plot(mrres$res, mrres$harm)[[1]]
+      ggsave(file.path(PLOTS_DIR, paste0(safe_id, "_mr_scatter.png")), p, width = 5.5, height = 4.5, dpi = 300)
+    }
+  }
+  if (has_evidence) plot_zz(d, safe_id, symbol)
+}
+
+coloc_df <- rbindlist(lapply(coloc_rows, as.data.frame), fill = TRUE)
+fwrite(coloc_df, file.path(RESULTS_DIR, "coloc_results.csv"))
+heidi_df <- rbindlist(heidi_rows, fill = TRUE)
+fwrite(heidi_df, file.path(RESULTS_DIR, "heidi_results.csv"))
+mr_df <- rbindlist(mr_rows, fill = TRUE)
+if (ncol(mr_df) > 0) mr_df$p_bonferroni_threshold <- 0.05 / N_TOTAL_GENES
+fwrite(mr_df, file.path(RESULTS_DIR, "mr_results.csv"))
+
+cat("\n=== coloc results ===\n"); print(coloc_df)
+cat("\n=== HEIDI results ===\n"); print(heidi_df)
+cat("\n=== MR results ===\n"); print(mr_df)
+
+# summary_table.csv - same empty-safe pattern as run_coloc_mr.R (a shard can
+# legitimately have zero genes with any result at all)
+summary_cols <- c("gene_id", "hgnc_symbol", "tissue", "method", "nsnp", "b", "se", "pval",
+                   "p_bonferroni_threshold", "PP.H4.abf", "PP.H3.abf", "heidi_pvalue", "heidi_nsnp")
+if (ncol(mr_df) > 0 && ncol(coloc_df) > 0) {
+  ivw <- mr_df[mr_df$method %in% c("Wald ratio", "Inverse variance weighted"), ]
+  ivw$method <- ifelse(ivw$method == "Inverse variance weighted", "IVW", "WR")
+  summary_df <- merge(ivw, coloc_df, by.x = "id.exposure", by.y = "gene_id")
+  # heidi_df also carries hgnc_symbol/tissue (for its own standalone CSV) -
+  # both already came through from coloc_df in the merge above, so only pull
+  # heidi_pvalue/heidi_nsnp here to avoid a tissue.x/tissue.y collision
+  summary_df <- merge(summary_df, heidi_df[, .(gene_id, heidi_pvalue, heidi_nsnp)],
+                       by.x = "id.exposure", by.y = "gene_id", all.x = TRUE)
+  summary_df$PP.H4.abf <- as.numeric(summary_df$PP.H4.abf)
+  summary_df$PP.H3.abf <- as.numeric(summary_df$PP.H3.abf)
+  setnames(summary_df, "id.exposure", "gene_id")
+  setnames(summary_df, "hgnc_symbol.x", "hgnc_symbol")
+  summary_df <- summary_df[order(summary_df$pval), ]
+} else {
+  summary_df <- data.table()
+}
+if (ncol(summary_df) == 0) summary_df <- setNames(data.table(matrix(nrow = 0, ncol = length(summary_cols))), summary_cols)
+missing_cols <- setdiff(summary_cols, names(summary_df))
+for (mc in missing_cols) summary_df[[mc]] <- NA
+fwrite(summary_df[, ..summary_cols], file.path(RESULTS_DIR, "summary_table.csv"))
+
+hits_final <- summary_df[summary_df$PP.H4.abf > COLOC_PP4_CUT & summary_df$pval < (0.05 / N_TOTAL_GENES), ]
+cat(sprintf("\n=== eQTL-disease hits (PP4>%.2f AND MR p<Bonferroni) ===\n", COLOC_PP4_CUT))
+if (nrow(hits_final) > 0) print(hits_final) else cat("(none)\n")
+fwrite(hits_final, file.path(RESULTS_DIR, "eqtl_disease_hits.csv"))
+
+cat(sprintf("\nDone. Results + plots in %s\n", RESULTS_DIR))

@@ -1,0 +1,79 @@
+digraph pipeline {
+  rankdir=TB;
+  fontname="Helvetica";
+  node [fontname="Helvetica", fontsize=11, shape=box, style="rounded,filled", fillcolor="#EEF3FA", color="#4C72B0"];
+  edge [fontname="Helvetica", fontsize=9, color="#666666"];
+
+  // Data layer
+  subgraph cluster_data {
+    label="Data layer (built once)";
+    style="rounded"; color="#999999"; fontsize=12;
+    tar [label="2940 UKB-PPP protein\n.tar files (per-chrom gz)", shape=cylinder, fillcolor="#FDF2E9"];
+    meta [label="Olink metadata:\nprotein map, rsid map", shape=cylinder, fillcolor="#FDF2E9"];
+    gscanraw [label="GSCAN\nDrinksPerWeek.txt.gz", shape=cylinder, fillcolor="#FDF2E9"];
+
+    build_assoc [label="build_assoc_batch.py\n(stream tar, no disk extract,\njoin rsid/pos19)"];
+    build_gscan [label="build_gscan_parquet.py"];
+
+    assoc [label="assoc + sig_hits\nParquet, by chrom", shape=cylinder, fillcolor="#E8F0E3"];
+    dim [label="protein + variant_map\ntables", shape=cylinder, fillcolor="#E8F0E3"];
+    gp [label="gscan_drinksperweek\nParquet, by chrom", shape=cylinder, fillcolor="#E8F0E3"];
+
+    tar -> build_assoc -> assoc;
+    meta -> dim;
+    gscanraw -> build_gscan -> gp;
+
+    catalog [label="DuckDB catalog\n(views over Parquet)", shape=cylinder, fillcolor="#DCE8F5", peripheries=2];
+    assoc -> catalog; dim -> catalog; gp -> catalog;
+  }
+
+  // Selection
+  subgraph cluster_select {
+    label="Candidate selection";
+    style="rounded"; color="#999999"; fontsize=12;
+    find_overlaps [label="find_overlaps.py\nclump GSCAN GW-sig SNPs\n-> 42 lead loci; check proximity\nto all 2940 protein genes"];
+    candidates [label="19 candidate proteins\n(tight cis distance /\nknown alcohol biology)", shape=box, fillcolor="#FFF6D9"];
+  }
+  catalog -> find_overlaps;
+  find_overlaps -> candidates;
+  candidates -> tar [label="load if not\nalready in assoc", style=dashed];
+
+  // Per-protein loop
+  subgraph cluster_loop {
+    label="Per-protein analysis (loop over 19)";
+    style="rounded"; color="#999999"; fontsize=12;
+    prep [label="prepare_coloc_mr_inputs.py\npull cis window (+/-1Mb),\njoin GSCAN region on rsid,\nharmonize alleles"];
+    csv [label="harmonized exposure+\noutcome CSV", shape=cylinder, fillcolor="#E8F0E3"];
+    coloc [label="coloc.abf  (R: coloc)"];
+    inst [label="select GW-sig cis SNPs"];
+    clump [label="LD clump\n(plink1.9 + 1000G EUR)"];
+    mr [label="TwoSampleMR:\nWald ratio / IVW /\nMR-Egger / weighted median"];
+    regplot [label="regional plot\n(sentinel SNP in red)"];
+    scatter [label="MR scatter plot"];
+    zz [label="plot_zz.py\nZ x Z diagnostic plot"];
+    results [label="coloc_results.csv\nmr_results.csv", shape=cylinder, fillcolor="#E8F0E3"];
+
+    prep -> csv;
+    csv -> coloc -> results;
+    csv -> inst -> clump -> mr -> results;
+    csv -> regplot;
+    mr -> scatter;
+    csv -> zz;
+  }
+  catalog -> prep;
+  candidates -> prep;
+
+  // Output
+  subgraph cluster_out {
+    label="Output";
+    style="rounded"; color="#999999"; fontsize=12;
+    filter [label="PP4 > 0.8 AND\nMR p < Bonferroni?", shape=diamond, fillcolor="#FDEBEB"];
+    hits [label="coloc_and_mr_hits.csv\n(0 pass strict bar)", fillcolor="#FDEBEB"];
+    apobr [label="APOBR flagged as\nnear-miss (PP4=0.73)\nvia regional + Z x Z plots", fillcolor="#FDEBEB"];
+    md [label="docs/gscan_coloc_mr_pipeline.md\n-> Kurt via Open WebUI", shape=note, fillcolor="#DCE8F5", peripheries=2];
+  }
+  results -> filter;
+  filter -> hits [label="pass"];
+  filter -> apobr [label="none pass"];
+  results -> md; regplot -> md; scatter -> md; zz -> md; hits -> md; apobr -> md;
+}

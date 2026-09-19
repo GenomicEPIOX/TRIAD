@@ -1,0 +1,6 @@
+duckdb
+pandas
+numpy
+pyarrow
+matplotlib
+PyMuPDF
