@@ -15,13 +15,16 @@ Usage:
       --cis-window-bp 150000 --out db/my_trait_Whole_Blood_eqtl_screen.csv
 """
 import argparse
+import sys
 from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 
-GTEX_DIR = Path("/Volumes/Duckdbs/GTEX_duckdb")
+sys.path.insert(0, str(Path(__file__).parent))
+import gtex_store  # noqa: E402
+
 GWS_LOG10P = -np.log10(5e-8)
 
 
@@ -36,18 +39,29 @@ def main():
     tissue = candidates["tissue"].iloc[0]
     print(f"{len(candidates)} candidate genes to screen (tissue: {tissue})")
 
-    gtex_path = GTEX_DIR / f"{tissue}.duckdb"
+    gtex_store.check_tissue(tissue)
+    # One query against the tissue's p<1e-5 table, which holds everything that can
+    # pass the 5e-8 test. So max_log10p is left blank for genes with nothing below 1e-5.
+    window = pd.DataFrame({
+        "gene_id": candidates["gene_id"],
+        "chrom": candidates["trait_chrom"].astype(str),
+        "lo": candidates["tss"].astype(int) - args.cis_window_bp,
+        "hi": candidates["tss"].astype(int) + args.cis_window_bp,
+    })
     con = duckdb.connect()
-    con.sql(f"ATTACH '{gtex_path}' AS gtex (READ_ONLY)")
+    con.register("cand", window)
+    min_p = dict(con.sql(f"""
+        SELECT c.gene_id, min(s.pval_nominal)
+        FROM cand c JOIN read_parquet('{gtex_store.sig_path(tissue)}', hive_partitioning=false) s
+          ON s.gene_id = c.gene_id AND s.chrom = c.chrom AND s.pos BETWEEN c.lo AND c.hi
+        GROUP BY c.gene_id
+    """).fetchall())
 
     rows = []
     for _, r in candidates.iterrows():
-        lo, hi = int(r["tss"]) - args.cis_window_bp, int(r["tss"]) + args.cis_window_bp
-        max_p = con.sql(f"""
-            SELECT max(-log10(pval_nominal)) FROM gtex.eqtls
-            WHERE gene_id = '{r['gene_id']}' AND chr = 'chr{r['trait_chrom']}' AND pos BETWEEN {lo} AND {hi}
-        """).fetchone()[0]
-        has_ev = (max_p is not None) and (max_p >= GWS_LOG10P)
+        p = min_p.get(r["gene_id"])
+        max_p = np.nan if p is None else -np.log10(p)
+        has_ev = bool(max_p >= GWS_LOG10P)
         rows.append({**r.to_dict(), "max_log10p": max_p, "has_evidence": has_ev})
 
     out_df = pd.DataFrame(rows)

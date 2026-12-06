@@ -14,8 +14,8 @@
 #                                  the EXPOSURE side - this determines the
 #                                  real "of interest" set used from here on)
 #   3. generate_report_pdf.py   - main pQTL-disease report
-#   4. screen_eqtl_tissues.py   - fast (no PLINK) pre-screen of every GTEx
-#                                  tissue for the "of interest" proteins only
+#   4. screen_eqtl_tissues.py   - fast (no PLINK) pre-screen of each selected
+#                                  GTEx tissue for the "of interest" proteins only
 #   5. prepare_triangulation_inputs.py + run_triangulation.R, one process per
 #                                  tissue, run only for (protein, tissue)
 #                                  pairs the screen found evidence for
@@ -24,7 +24,7 @@
 #                                  plots) and an explicit list of proteins
 #                                  with no eQTL evidence in any tissue
 #
-# Optional, only when --eqtl-disease-tissue is given (opt-in: this scope is
+# Optional, only when --eqtl-disease is given (opt-in: this scope is
 # far larger than the protein-anchored stages above - a single tissue's
 # candidate count typically runs into the thousands, not hundreds, since it
 # isn't limited to the ~2940-protein UKB-PPP panel):
@@ -32,6 +32,13 @@
 #      prepare_eqtl_disease_inputs.py + sharded run_eqtl_disease_coloc.R -
 #      standalone eQTL vs disease, genome-wide, no protein/pQTL layer at all
 #   8. generate_eqtl_disease_report.py - its own report
+#
+# Tissues: --tissues applies to EVERY eQTL step (4, 5, 7). It takes 'all'
+# (default: every tissue in the GTEx Parquet folder), a list 'Liver,Whole_Blood',
+# or @file with one name per line. Names: python3 scripts/gtex_store.py --list
+# eQTL data is read from $GTEX_PARQUET_DIR (default in scripts/gtex_store.py).
+#   --eqtl-disease               run steps 7-8 on the --tissues selection
+#   --eqtl-disease-tissue LIST   run steps 7-8 on a different list instead
 #
 # Final step, always: merge_reports.py concatenates every report actually
 # produced (1, 2, or 3 of them depending on --skip-eqtl / --eqtl-disease-tissue)
@@ -42,10 +49,12 @@
 #      python3 scripts/build_gwas_parquet.py /path/to/sumstats.tsv.gz \
 #        --trait-name my_trait --build hg19 --chrom-col ... [--dry-run first]
 #
-# Usage:
-#   env PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin" \
-#     bash scripts/run_full_pipeline.sh --trait-view my_trait \
-#       --outcome-label "My Trait" --outcome-type cc --outcome-case-fraction 0.15
+# Usage (python3 on your PATH needs duckdb, pandas, numpy, pyarrow, matplotlib and
+# PyMuPDF - see requirements.txt; the
+# script sets its own PATH for Rscript):
+#   bash scripts/run_full_pipeline.sh --trait-view my_trait \
+#     --outcome-label "My Trait" --outcome-type cc --outcome-case-fraction 0.15
+#   bash scripts/run_full_pipeline.sh ... --tissues Liver,Whole_Blood --eqtl-disease
 #
 # Re-running the same command after a failure skips stages whose output
 # already exists (see --skip-* below and each stage's own existence check) -
@@ -66,22 +75,24 @@ safe_rm_rf() {
   rm -rf "$1" 2>/dev/null || true
 }
 
-ROOT=/Volumes/Elements/protein_PPP
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+export PIPELINE_ROOT="${PIPELINE_ROOT:-/Volumes/Elements/protein_PPP}"
+ROOT="$PIPELINE_ROOT"
 R_ENV="env PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
-ALL_TISSUES="Brain_Caudate_basal_ganglia,Brain_Cerebellar_Hemisphere,Brain_Cerebellum,Brain_Hippocampus,Brain_Nucleus_accumbens_basal_ganglia,Brain_Putamen_basal_ganglia,Breast_Mammary_Tissue,Liver,Lung,Prostate,Small_Intestine_Terminal_Ileum,Stomach,Testis,Thyroid,Whole_Blood"
 
 TRAIT_VIEW=""
 OUTCOME_LABEL=""
 OUTCOME_TYPE="quant"
 OUTCOME_CASE_FRACTION=""
 N_CORES=20
-TISSUES="$ALL_TISSUES"
+TISSUES="all"
 PP4_THRESHOLD=0.5
 WINDOW_SIZES="150000,500000,1000000"
 CIS_WINDOW_BP=1000000
 SKIP_OVERLAPS=0
 SKIP_COLOC_MR=0
 SKIP_EQTL=0
+EQTL_DISEASE=0
 EQTL_DISEASE_TISSUE=""
 EQTL_DISEASE_WINDOW_BP=150000
 SKIP_EQTL_DISEASE_EXISTING=0
@@ -99,10 +110,11 @@ while [ $# -gt 0 ]; do
     --skip-overlaps) SKIP_OVERLAPS=1; shift ;;
     --skip-coloc-mr) SKIP_COLOC_MR=1; shift ;;
     --skip-eqtl) SKIP_EQTL=1; shift ;;
+    --eqtl-disease) EQTL_DISEASE=1; shift ;;
     --eqtl-disease-tissue) EQTL_DISEASE_TISSUE="$2"; shift 2 ;;
     --eqtl-disease-window-bp) EQTL_DISEASE_WINDOW_BP="$2"; shift 2 ;;
     --skip-eqtl-disease-existing) SKIP_EQTL_DISEASE_EXISTING=1; shift ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -114,6 +126,20 @@ fi
 if [ "$OUTCOME_TYPE" = "cc" ] && [ -z "$OUTCOME_CASE_FRACTION" ]; then
   echo "Error: --outcome-type cc requires --outcome-case-fraction" >&2
   exit 1
+fi
+
+# Check the tissue names now (before cd, so a relative @file works), not hours in
+if [ "$SKIP_EQTL" = "0" ]; then
+  TISSUES=$(python3 "$SCRIPT_DIR/gtex_store.py" --resolve "$TISSUES")
+  if [ "$EQTL_DISEASE" = "1" ] && [ -z "$EQTL_DISEASE_TISSUE" ]; then EQTL_DISEASE_TISSUE="all"; fi
+  if [ "$EQTL_DISEASE_TISSUE" = "all" ]; then
+    EQTL_DISEASE_TISSUE="$TISSUES"
+  elif [ -n "$EQTL_DISEASE_TISSUE" ]; then
+    EQTL_DISEASE_TISSUE=$(python3 "$SCRIPT_DIR/gtex_store.py" --resolve "$EQTL_DISEASE_TISSUE")
+  fi
+  echo "eQTL tissues: $TISSUES"
+elif [ "$EQTL_DISEASE" = "1" ] || [ -n "$EQTL_DISEASE_TISSUE" ]; then
+  echo "Note: --skip-eqtl stops before every eQTL step, including the eQTL-vs-disease one" >&2
 fi
 
 cd "$ROOT"
@@ -171,38 +197,43 @@ if [ "$SKIP_EQTL" = "1" ]; then
   exit 0
 fi
 
-echo "=== 4. all-tissue eQTL pre-screen (no PLINK) ==="
+echo "=== 4. eQTL pre-screen of the selected tissues (no PLINK) ==="
 python3 scripts/screen_eqtl_tissues.py \
   --disease-results "$COLOC_RESULTS_DIR/summary_table.csv" \
   --pp4-threshold "$PP4_THRESHOLD" \
+  --tissues "$TISSUES" \
   --out "$SCREEN_CSV"
 
 echo "=== 5. per-tissue triangulation (only screen-passing pairs, tissue-parallel) ==="
 safe_rm_rf "$BYTISSUE_ROOT"
-python3 - "$SCREEN_CSV" "$BYTISSUE_ROOT" <<'PYEOF'
+mkdir -p "$BYTISSUE_ROOT"
+# Candidate lists are kept per trait, and only the tissues named by THIS screen are
+# run, so files left over from an earlier run can't be picked up.
+CAND_DIR="db/triangulation_inputs/${TRAIT_VIEW}_candidates"
+safe_rm_rf "$CAND_DIR"
+EVIDENCE=$(python3 - "$SCREEN_CSV" "$CAND_DIR" <<'PYEOF'
 import sys, os, pandas as pd
-screen_csv, out_root = sys.argv[1], sys.argv[2]
+screen_csv, cand_dir = sys.argv[1], sys.argv[2]
 df = pd.read_csv(screen_csv)
 ev = df[df["has_evidence"]]
-os.makedirs("/tmp/pipeline_tissue_candidates", exist_ok=True)
+os.makedirs(cand_dir, exist_ok=True)
 for tissue, grp in ev.groupby("tissue"):
-    grp[["protein_id", "hgnc_symbol"]].to_csv(f"/tmp/pipeline_tissue_candidates/{tissue}.csv", index=False)
+    grp[["protein_id", "hgnc_symbol"]].to_csv(f"{cand_dir}/{tissue}.csv", index=False)
 print(",".join(sorted(ev["tissue"].unique())))
 PYEOF
+)
 
 IFS=',' read -ra TISSUE_LIST <<< "$TISSUES"
 EVIDENCE_TISSUES=()
-for t in "${TISSUE_LIST[@]}"; do
-  if [ -f "/tmp/pipeline_tissue_candidates/$t.csv" ]; then EVIDENCE_TISSUES+=("$t"); fi
-done
+if [ -n "$EVIDENCE" ]; then IFS=',' read -ra EVIDENCE_TISSUES <<< "$EVIDENCE"; fi
 echo "${#EVIDENCE_TISSUES[@]} of ${#TISSUE_LIST[@]} tissues have >=1 (protein,tissue) pair with eQTL evidence"
 
 pids=()
-for t in "${EVIDENCE_TISSUES[@]}"; do
+for t in ${EVIDENCE_TISSUES[@]+"${EVIDENCE_TISSUES[@]}"}; do
   (
     python3 scripts/prepare_triangulation_inputs.py \
       --trait-view "$TRAIT_VIEW" --tissue "$t" \
-      --candidates-csv "/tmp/pipeline_tissue_candidates/$t.csv" \
+      --candidates-csv "$CAND_DIR/$t.csv" \
       --out-dir "db/triangulation_inputs/${TRAIT_VIEW}_bytissue/$t" \
       > "/tmp/${TRAIT_VIEW}_eqtl_extract_$t.log" 2>&1
     $R_ENV Rscript scripts/run_triangulation.R \
@@ -214,18 +245,19 @@ for t in "${EVIDENCE_TISSUES[@]}"; do
   pids+=($!)
 done
 fail=0
-for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || fail=1; done
 if [ "$fail" = "1" ]; then
   echo "One or more tissue runs failed - check /tmp/${TRAIT_VIEW}_eqtl_*.log" >&2
   exit 1
 fi
 
 echo "=== 6. combined eQTL report ==="
-python3 - "$BYTISSUE_ROOT" "${EVIDENCE_TISSUES[@]}" <<'PYEOF'
+python3 - "$BYTISSUE_ROOT" ${EVIDENCE_TISSUES[@]+"${EVIDENCE_TISSUES[@]}"} <<'PYEOF'
 import sys, pandas as pd
 out_root, tissues = sys.argv[1], sys.argv[2:]
 frames = [pd.read_csv(f"{out_root}/{t}/triangulation_results.csv") for t in tissues]
-pd.concat(frames, ignore_index=True).to_csv(f"{out_root}/all_tissues_combined.csv", index=False)
+combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["protein_id", "hgnc_symbol", "tissue"])
+combined.to_csv(f"{out_root}/all_tissues_combined.csv", index=False)
 PYEOF
 
 python3 scripts/generate_multitissue_report.py \
@@ -237,7 +269,6 @@ python3 scripts/generate_multitissue_report.py \
 
 EQTL_DISEASE_REPORT=""
 if [ -n "$EQTL_DISEASE_TISSUE" ]; then
-  if [ "$EQTL_DISEASE_TISSUE" = "all" ]; then EQTL_DISEASE_TISSUE="$ALL_TISSUES"; fi
   IFS=',' read -ra EQTL_TISSUE_LIST <<< "$EQTL_DISEASE_TISSUE"
   EQTL_BYTISSUE_ROOT="db/results/${TRAIT_VIEW}_eqtl_bytissue"
 
@@ -302,7 +333,7 @@ PYEOF
   done
 
   if [ "${#DONE_TISSUES[@]}" -gt 0 ]; then
-    echo "=== 8. standalone eQTL-disease report (all tissues combined) ==="
+    echo "=== 8. standalone eQTL-disease report (selected tissues combined) ==="
     python3 scripts/generate_eqtl_disease_multitissue_report.py \
       --results-root "$EQTL_BYTISSUE_ROOT" --tissues "$(IFS=,; echo "${DONE_TISSUES[*]}")" \
       --outcome-label "$OUTCOME_LABEL" --pp4-threshold "$PP4_THRESHOLD" \
@@ -319,7 +350,7 @@ MERGE_ARGS=(--out "$COMBINED_PDF" --title "$OUTCOME_LABEL - Combined Report"
   --section "pQTL vs Disease" "$COLOC_RESULTS_DIR/report.pdf"
   --section "Protein pQTL x eQTL x Disease (by tissue)" "$BYTISSUE_ROOT/multitissue_report.pdf")
 if [ -n "$EQTL_DISEASE_REPORT" ]; then
-  MERGE_ARGS+=(--section "Standalone eQTL vs Disease (genome-wide, all tissues)" "$EQTL_DISEASE_REPORT")
+  MERGE_ARGS+=(--section "Standalone eQTL vs Disease (genome-wide, ${#EQTL_TISSUE_LIST[@]} tissue(s))" "$EQTL_DISEASE_REPORT")
 fi
 python3 scripts/merge_reports.py "${MERGE_ARGS[@]}"
 

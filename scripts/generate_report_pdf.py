@@ -21,6 +21,8 @@ db/coloc_mr_inputs/<trait-view>/<protein>.csv (for the Z x Z plot, generated
 here on demand for proteins of interest that don't already have one).
 """
 import argparse
+import os
+import gc
 import re
 import subprocess
 import sys
@@ -33,7 +35,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-ROOT = Path("/Volumes/Elements/protein_PPP")
+ROOT = Path(os.environ.get("PIPELINE_ROOT", "/Volumes/Elements/protein_PPP"))
 
 
 def safe_name(protein_id: str) -> str:
@@ -147,7 +149,7 @@ def add_summary_table(pdf, df: pd.DataFrame, rows_per_page=28):
         fig, ax = plt.subplots(figsize=(8.5, 11))
         ax.axis("off")
         if start == 0:
-            ax.set_title("All proteins tested (sorted by MR p-value)", fontsize=13, pad=20)
+            ax.set_title("Protein results (sorted by MR p-value)", fontsize=13, pad=20)
         tbl = ax.table(cellText=chunk.values, colLabels=headers, loc="upper center", cellLoc="center")
         tbl.auto_set_font_size(False)
         tbl.set_fontsize(8)
@@ -223,6 +225,47 @@ def add_protein_page(pdf, row, plots_dir: Path, sensitivity: pd.DataFrame | None
     plt.close(fig)
 
 
+PAGES_PER_PART = 20
+
+
+def join_pdfs(parts, out_path: Path):
+    import pymupdf
+    merged = pymupdf.open()
+    for part in parts:
+        with pymupdf.open(part) as src:
+            merged.insert_pdf(src)
+    merged.save(out_path)
+    merged.close()
+    for part in parts:
+        part.unlink()
+
+
+def write_null_report(out_path: Path, trait_view, outcome_label, sensitivity, pp4_threshold):
+    """No protein qualified in any window: report every candidate's best values."""
+    from matplotlib.backends.backend_pdf import PdfPages
+    n_tested = sensitivity["protein_id"].nunique()
+    bonferroni = 0.05 / n_tested
+    best = (sensitivity.groupby(["protein_id", "hgnc_symbol"], as_index=False)
+            .agg(pp4=("PP.H4.abf", "max"), mrp=("mr_pval", "min"))
+            .sort_values("pp4", ascending=False))
+    cells = [[r.hgnc_symbol, "NA" if pd.isna(r.pp4) else f"{r.pp4:.3f}",
+              "NA" if pd.isna(r.mrp) else f"{r.mrp:.2e}"] for r in best.itertuples()]
+    with PdfPages(out_path) as pdf:
+        add_title_page(pdf, trait_view, outcome_label, n_tested, 0, 0, pp4_threshold, bonferroni, sensitivity)
+        for start in range(0, len(cells), 28):
+            fig, ax = plt.subplots(figsize=(8.5, 11))
+            ax.axis("off")
+            ax.set_title("No protein qualified - best value per candidate across windows\n"
+                         "(max PP4 and min MR p may come from different windows)", fontsize=11, pad=20)
+            tbl = ax.table(cellText=cells[start:start + 28], colLabels=["Protein", "Max PP4", "Min MR p"],
+                           loc="upper center", cellLoc="center")
+            tbl.scale(1, 1.4)
+            pdf.savefig(fig)
+            plt.close(fig)
+    print(f"{n_tested} proteins tested, 0 of interest, 0 strict hits")
+    print(f"Report -> {out_path} (null result)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trait-view", required=True)
@@ -239,10 +282,14 @@ def main():
     plots_dir = results_dir / "plots"
     out_path = Path(args.out) if args.out else results_dir / "report.pdf"
 
-    combined = load_combined(results_dir)
     sensitivity = load_sensitivity(results_dir)
+    if sensitivity is not None and not (results_dir / "coloc_results.csv").exists():
+        write_null_report(out_path, args.trait_view, outcome_label, sensitivity, args.pp4_threshold)
+        return
+    combined = load_combined(results_dir)
     bonferroni = combined["p_bonferroni_threshold"].iloc[0]
-    n_tested = len(combined)
+    # in window-sweep mode `combined` holds only qualifying proteins; the sweep file has all of them
+    n_tested = sensitivity["protein_id"].nunique() if sensitivity is not None else len(combined)
 
     interesting = combined[(combined["pval"] < bonferroni) | (combined["PP.H4.abf"] > args.pp4_threshold)]
     strict_hits = combined[(combined["pval"] < bonferroni) & (combined["PP.H4.abf"] > 0.8)]
@@ -259,13 +306,21 @@ def main():
         ensure_zz_plot(row["protein_id"], row["hgnc_symbol"], outcome_label, input_dir, plots_dir)
 
     from matplotlib.backends.backend_pdf import PdfPages
-    with PdfPages(out_path) as pdf:
-        n_rescued = int((~combined["is_primary_window"].fillna(True)).sum()) if "is_primary_window" in combined.columns else 0
+    # PdfPages holds every embedded image in memory until it closes, so write
+    # the report in small parts and join them (large traits have 100s of pages).
+    n_rescued = int((~combined["is_primary_window"].fillna(True)).sum()) if "is_primary_window" in combined.columns else 0
+    parts = [out_path.with_name(f"{out_path.stem}.part000.pdf")]
+    with PdfPages(parts[0]) as pdf:
         add_title_page(pdf, args.trait_view, outcome_label, n_tested, len(interesting),
                         len(strict_hits), args.pp4_threshold, bonferroni, sensitivity, n_rescued)
         add_summary_table(pdf, combined)
-        for _, row in interesting.iterrows():
-            add_protein_page(pdf, row, plots_dir, sensitivity)
+    for start in range(0, len(interesting), PAGES_PER_PART):
+        parts.append(out_path.with_name(f"{out_path.stem}.part{len(parts):03d}.pdf"))
+        with PdfPages(parts[-1]) as pdf:
+            for _, row in interesting.iloc[start:start + PAGES_PER_PART].iterrows():
+                add_protein_page(pdf, row, plots_dir, sensitivity)
+        gc.collect()
+    join_pdfs(parts, out_path)
 
     print(f"Report -> {out_path} ({len(interesting)} protein pages)")
 

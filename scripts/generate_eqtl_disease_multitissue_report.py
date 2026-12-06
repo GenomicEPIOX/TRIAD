@@ -20,6 +20,7 @@ Usage:
 """
 import argparse
 import re
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -41,12 +42,13 @@ def safe_name(gene_id: str, symbol: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}_{gene_id}")
 
 
-def add_title_page(pdf, outcome_label, n_tissues, n_rows, n_genes, n_interest, n_hits, pp4_threshold):
+def add_title_page(pdf, outcome_label, tissues, n_rows, n_genes, n_interest, n_hits, pp4_threshold):
+    n_tissues = len(tissues)
     fig = plt.figure(figsize=(8.5, 11))
     fig.text(0.5, 0.85, outcome_label, fontsize=22, ha="center", weight="bold")
-    fig.text(0.5, 0.80, f"Standalone eQTL vs disease, all {n_tissues} GTEx tissues (no protein/pQTL layer)", fontsize=11, ha="center", color="#555")
+    fig.text(0.5, 0.80, f"Standalone eQTL vs disease, {n_tissues} GTEx tissue(s) (no protein/pQTL layer)", fontsize=11, ha="center", color="#555")
     lines = [
-        f"Total (gene, tissue) results across all {n_tissues} tissues: {n_rows}",
+        f"Total (gene, tissue) results across {n_tissues} tissue(s): {n_rows}",
         f"Distinct genes tested in at least one tissue: {n_genes}",
         f"Genes of interest in >=1 tissue (MR p<Bonferroni OR PP4>{pp4_threshold}): {n_interest}",
         f"Strict hits in >=1 tissue (PP4>0.8 AND MR p<Bonferroni): {n_hits}",
@@ -59,6 +61,9 @@ def add_title_page(pdf, outcome_label, n_tissues, n_rows, n_genes, n_interest, n
         "pipeline's single shared candidate list).",
     ]
     fig.text(0.08, 0.72, "\n".join(lines), fontsize=9.5, va="top", family="monospace")
+    tissue_text = textwrap.fill("Tissues: " + ", ".join(tissues), width=95,
+                                break_on_hyphens=False, break_long_words=False)
+    fig.text(0.08, 0.35, tissue_text, fontsize=8, va="top", family="monospace", color="#555")
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -170,7 +175,7 @@ def main():
 
     from matplotlib.backends.backend_pdf import PdfPages
     with PdfPages(args.out) as pdf:
-        add_title_page(pdf, args.outcome_label, len(tissues), len(combined), n_genes,
+        add_title_page(pdf, args.outcome_label, tissues, len(combined), n_genes,
                         len(best_rows), best_rows["gene_id"].isin(strict["gene_id"]).sum(), args.pp4_threshold)
         add_summary_table(pdf, best_rows)
         for _, best_row in best_rows.iterrows():

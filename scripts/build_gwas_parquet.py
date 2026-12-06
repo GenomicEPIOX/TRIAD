@@ -180,7 +180,8 @@ def main():
     con = duckdb.connect()
     rel = con.sql(f"""
         SELECT {', '.join(select_parts)}
-        FROM read_csv('{args.input}', delim='{delim_sql}', header=true)
+        FROM read_csv('{args.input}', delim='{delim_sql}', header=true,
+                      types={{'{cols['chrom']}': 'VARCHAR'}})
         WHERE {cols['pval']} IS NOT NULL
     """)
     tbl = rel.to_arrow_table()

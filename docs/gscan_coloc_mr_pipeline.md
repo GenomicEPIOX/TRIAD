@@ -11,6 +11,12 @@ window (see [Choosing a window size](#choosing-a-window-size)), and supports
 `--direction reverse` for locus-restricted reverse MR (see
 [Reverse MR](#reverse-mr---direction-reverse)).
 
+Everything is wired together by `scripts/run_full_pipeline.sh` (protein
+colocalisation, an eQTL screen across tissues, three-way triangulation, an
+optional standalone eQTL-vs-disease scan, one combined PDF). eQTL data comes
+from Parquet files read through `scripts/gtex_store.py`, and `--tissues`
+chooses which tissues to use — see [eQTL data and tissue selection](#eqtl-data-and-tissue-selection).
+
 ## What this does
 
 For a chosen outcome GWAS trait, against the UKB-PPP Olink pQTL panel:
@@ -683,13 +689,23 @@ known Olink failure mode - the "pQTL" reflects an epitope-binding artifact
 (a coding variant changing antibody affinity) rather than a true abundance
 change, not something the pQTL-vs-disease pipeline alone can distinguish.
 
-**Data**: `/Volumes/Duckdbs/GTEX_duckdb/<Tissue>.duckdb` (local disk, not
-SMB - 14 tissues, one file each, ~8-31GB, already indexed on
-`gene_id`/`rsid`/`chr,pos`). GTEx v8 is hg38, matching `assoc`'s `pos38`
-directly - no build conversion, so none of gotcha #11's risk applies here.
-Sample size (`N`, needed by `coloc.abf` but absent as a direct column) is
-recovered exactly from `ma_count / (2 * maf)`, verified against GTEx's
-published per-tissue N.
+**Data** (since 5 Dec 2026): Parquet under
+`/Volumes/Elements/GTEX_duckdb/GTEx_v8_parquet` (override with
+`GTEX_PARQUET_DIR`), built from the raw `*.allpairs.txt.gz` files in
+`GTEx_v8/` by `build_gtex_parquet.py` and read only through `gtex_store.py`.
+To add a tissue, drop its raw file in `GTEx_v8/` and rerun the build script.
+Chromosomes 1-22 only are analysed (chrX has no rsIDs). GTEx v8 is hg38,
+matching `assoc`'s `pos38`. Sample size is `ma_count / (2 * maf)`, stored in
+`tissues.csv`.
+
+**Tissue choice**: `run_full_pipeline.sh --tissues all|A,B|@file` applies to
+every eQTL step; `--eqtl-disease` adds the standalone eQTL-vs-disease steps.
+`python3 scripts/gtex_store.py --list` shows the names.
+
+**Do not use the old per-tissue `*.duckdb` files for gene positions**: genes on
+chr10-19 are duplicated there labelled chr1, and chr20-22 labelled chr2 (empty
+rsid). Standalone eQTL-vs-disease results made from them (before 5 Dec 2026)
+miss genes and should be rerun without `--skip-eqtl-disease-existing`.
 
 **Scripts** (`prepare_eqtl_inputs.py` + `run_pqtl_eqtl_coloc.R`, both
 deliberately self-contained rather than sharing code with
@@ -718,11 +734,10 @@ already seen on the disease-GWAS side. `prepare_eqtl_inputs.py` drops these
 rows at extraction time (logged) rather than letting 1-2 bad rows fail
 `coloc.abf` for the whole protein.
 
-**Status**: run at full candidate-list scale for Prostate tissue against the
-prostate cancer trait. Whole_Blood (the UKB-PPP-tissue-matched sanity
-check) and the remaining GTEx tissues are planned but not yet run - see
-[File map](#file-map) for where results land per tissue
-(`db/eqtl_mr_inputs/<tissue>/`, `db/results/<tissue>_vs_pqtl/`).
+**Status**: this was the first two-way prototype, run for Prostate against
+the prostate cancer trait. It is superseded by the three-way triangulation
+below, which `run_full_pipeline.sh` runs for every tissue that shows evidence;
+see [File map](#file-map) for where results land.
 
 ### Three-way triangulation (pQTL x eQTL x disease, one report)
 
@@ -793,26 +808,72 @@ excluded from the final 6-hit list; this triangulation run independently
 reproduces that exclusion. A large MR p-value alone (VAMP8's is 1.4e-29)
 is not sufficient evidence of colocalization - always check PP4.
 
+## eQTL data and tissue selection
+
+**Storage.** GTEx v8 `*.allpairs.txt.gz` files are converted once to Parquet by
+`scripts/build_gtex_parquet.py` and then read only through `scripts/gtex_store.py`
+(no script opens the eQTL files directly). 49 tissues come to about 190 GB,
+about a quarter of the size of the same data as per-tissue DuckDB files.
+
+```
+GTEx_v8_parquet/
+├── genes.parquet                          gene_id, gene_name, biotype, description
+├── variants/chrom=N/part.parquet          variant_id, pos, ref, alt, rsid (hg38)
+├── eqtl/tissue=T/chrom=N/part.parquet     every tested gene-variant pair, sorted by gene_id, pos
+├── sig/tissue=T/part.parquet              pairs with p < 1e-5 (fast screening)
+├── tissue_genes/tissue=T/part.parquet     one row per gene: chrom, tss, n_variants, min_pval, n_gws
+└── tissues.csv                            one row per tissue, including sample size
+```
+
+- **Location**: `$GTEX_PARQUET_DIR`, or the default set in `gtex_store.py`.
+- **Chromosomes**: 1-22 only. chrX is stored but has no rsIDs, and variants are
+  matched between datasets by rsID, so chrX genes are reported as "not analysed".
+- **Sample size** per tissue is `ma_count / (2 * maf)`, stored in `tissues.csv`.
+- **Only files named `part.parquet` are data.** The network share can add
+  AppleDouble `._*` files beside them.
+
+**Adding tissues.** Put `<Tissue>.allpairs.txt.gz` in the raw folder (default
+`GTEX_duckdb/GTEx_v8/`) and run `python3 scripts/build_gtex_parquet.py`. It
+skips tissues already converted (`--overwrite` redoes them; `--tissues` limits
+it to some). Each tissue takes about 3 minutes. Set `GTEX_STAGING_DIR` to a
+fast local disk with 30+ GB free; the script stops if less than that is free.
+
+**Choosing tissues.** `--tissues` applies to every eQTL step of
+`run_full_pipeline.sh` (the screen, the triangulation, and the standalone scan):
+
+| Value | Meaning |
+|---|---|
+| `all` (default) | every tissue in the Parquet folder |
+| `Liver,Whole_Blood` | those tissues |
+| `@my_tissues.txt` | one name per line; `#` starts a comment; blank lines ignored |
+
+Names are checked against the data before anything runs; a typo stops the run
+and lists the valid names (`python3 scripts/gtex_store.py --list`). Add
+`--eqtl-disease` to also run the standalone eQTL-vs-disease scan on the same
+tissues, or `--eqtl-disease-tissue LIST` to give that scan its own list.
+Reports state which tissues were tested and list separately the proteins with
+no eQTL evidence, the proteins that could not be tested (chrX, or the gene
+isn't in that tissue's data), and those with evidence but no colocalisation
+result.
+
+**Old per-tissue DuckDB files — do not use for gene positions.** Their gene
+table put genes on chr10-19 under chr1 and chr20-22 under chr2 (with empty
+rsids). Standalone eQTL-vs-disease results made from them (before 5 Dec 2026)
+added false candidates (genes on another chromosome matched to a chr1/chr2
+locus) and missed real ones (about a quarter of gene-tissue pairs in the
+checked traits). Rerun them without `--skip-eqtl-disease-existing`. Protein
+screens and protein colocalisation inputs were unaffected: they gave identical
+results from both sources.
+
 ## Scaling up
 
-The pQTL database currently has 69/2940 proteins loaded. To run this analysis
-genome-wide (find every protein colocalizing with *any* GSCAN DrinksPerWeek
-locus, not just the 19 picked by hand here):
-
-1. Finish loading all 2940 proteins:
-   `python3 scripts/build_assoc_batch.py --glob "*.tar" --batch-id NNNN` in
-   batches (see main session notes — full load is estimated at 20-30 hours,
-   network-I/O-bound, safely run in chunks).
-2. Re-run `scripts/find_overlaps.py --trait-view gscan_drinksperweek` — it
-   already checks the full 2940-protein panel's gene coordinates, so once
-   their pQTL data is loaded the overlap step needs no changes, just re-run
-   `prepare_coloc_mr_inputs.py` and `run_coloc_mr.R` against the
-   newly-completed candidate list.
-3. Consider the coloc window fix (narrower windows, or `coloc.susie`) first —
-   applying it after scaling up means re-running coloc on ~10-50x more
-   candidate loci for no reason if the window issue is the same everywhere.
-
-This applies equally to any other trait loaded via `build_gwas_parquet.py`.
+All 2940 proteins are loaded, so a new trait needs no further pQTL loading: the
+overlap step already checks the full panel, and `run_full_pipeline.sh` only runs
+coloc/HEIDI/MR for proteins with genetic evidence on both sides. To run a new
+trait, load it with `scripts/build_gwas_parquet.py` and then run
+`run_full_pipeline.sh` (see the README). If you load a new pQTL panel instead,
+`build_assoc_batch.py --glob "*.tar" --batch-id NNNN` loads it in batches
+(network-bound; allow many hours) and `compact_assoc.py` merges small files.
 
 ## File map
 
@@ -829,6 +890,8 @@ protein_PPP/
 │       ├── window_sensitivity.csv, featured_windows.csv  # only when run with --window-sizes
 │       ├── report.pdf                                    # generate_report_pdf.py output - start here
 │       └── plots/*_regional.png, *_mr_scatter.png, *_zz_plot.png, *_heidi_plot.png
+├── GTEX_duckdb/GTEx_v8/*.allpairs.txt.gz                 # raw GTEx v8 files (input to build_gtex_parquet.py)
+├── GTEX_duckdb/GTEx_v8_parquet/                          # eQTL Parquet (see "eQTL data and tissue selection")
 ├── ld_reference/EUR.{bed,bim,fam}                        # 1000G EUR, for LD clumping (shared across traits)
 ├── scripts/
 │   ├── build_gwas_parquet.py                             # any new outcome trait -> queryable Parquet + catalog view
@@ -837,6 +900,16 @@ protein_PPP/
 │   ├── prepare_coloc_mr_inputs.py --trait-view <name>      # step 4
 │   ├── run_coloc_mr.R            --input-dir ...           # step 5
 │   ├── generate_report_pdf.py    --trait-view <name>       # step 6 (PDF report)
+│   ├── run_full_pipeline.sh                                # everything below in one command, one combined PDF
+│   ├── gtex_store.py                                       # the only reader of eQTL Parquet; --list, --resolve
+│   ├── build_gtex_parquet.py                               # raw GTEx allpairs -> Parquet (adds tissues)
+│   ├── screen_eqtl_tissues.py                              # which tissues have eQTL evidence per protein
+│   ├── prepare_triangulation_inputs.py / run_triangulation.R / generate_triangulation_report.py
+│   ├── generate_multitissue_report.py                      # best tissue per protein + proteins with no evidence
+│   ├── find_eqtl_overlaps.py, screen_eqtl_disease_genes.py, prepare_eqtl_disease_inputs.py,
+│   │   run_eqtl_disease_coloc.R, generate_eqtl_disease_report.py,
+│   │   generate_eqtl_disease_multitissue_report.py          # standalone eQTL vs disease (--eqtl-disease)
+│   ├── merge_coloc_shards.py, merge_reports.py             # combine shards / reports
 │   ├── plot_zz.py                                          # step 6b (optional single-protein diagnostic)
 │   ├── compact_assoc.py                                    # one-time file-count perf fix, see "How long this takes"
 │   └── install_r_packages.R

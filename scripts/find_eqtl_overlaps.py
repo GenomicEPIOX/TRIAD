@@ -33,9 +33,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from find_overlaps import collapse_to_lead_loci  # noqa: E402 - reuse, unmodified
+import gtex_store  # noqa: E402
 
 CATALOG_PATH = "/Users/josh/.ukbppp/catalog.duckdb"
-GTEX_DIR = Path("/Volumes/Duckdbs/GTEX_duckdb")
 
 
 def main():
@@ -51,13 +51,8 @@ def main():
     args = ap.parse_args()
     out_path = args.out or f"db/{args.trait_view}_{args.tissue}_eqtl_candidate_genes.csv"
 
-    gtex_path = GTEX_DIR / f"{args.tissue}.duckdb"
-    if not gtex_path.exists():
-        available = sorted(p.stem for p in GTEX_DIR.glob("*.duckdb"))
-        raise SystemExit(f"No GTEx database for tissue '{args.tissue}' at {gtex_path}\nAvailable: {available}")
-
+    gtex_store.check_tissue(args.tissue)
     con = duckdb.connect(CATALOG_PATH, read_only=True)
-    con.sql(f"ATTACH '{gtex_path}' AS gtex (READ_ONLY)")
 
     trait_sig = con.sql(f"""
         SELECT chrom, pos38 AS pos19, rsid, log10p
@@ -68,13 +63,8 @@ def main():
     leads = collapse_to_lead_loci(trait_sig, "log10p", args.locus_clump_bp)
     print(f"{args.trait_view}: {len(trait_sig)} genome-wide-sig SNPs -> {len(leads)} independent lead loci (hg38)")
 
-    genes = con.sql("""
-        SELECT e.gene_id, ANY_VALUE(g.gene_name) AS hgnc_symbol,
-               regexp_replace(ANY_VALUE(e.chr), '^chr', '') AS chrom,
-               ANY_VALUE(e.pos - e.tss_distance) AS tss
-        FROM gtex.eqtls e JOIN gtex.genes g ON e.gene_id = g.gene_id
-        GROUP BY e.gene_id
-    """).df()
+    # one row per gene (autosomes only - see gtex_store)
+    genes = gtex_store.tissue_genes(args.tissue)[["gene_id", "hgnc_symbol", "chrom", "tss"]]
     print(f"{len(genes)} genes tested for eQTLs in {args.tissue}")
 
     rows = []

@@ -126,6 +126,11 @@ if (nrow(manifest) == 0) stop("_manifest.csv is empty - nothing to run")
 # in practice, ~5.5h unsharded for 805 proteins x 3 windows on one core).
 N_TOTAL_PROTEINS <- nrow(manifest)
 SHARD_INDEX <- args$shard_index; SHARD_COUNT <- args$shard_count
+if (SHARD_INDEX > N_TOTAL_PROTEINS) {
+  # more shards than proteins - nothing for this one to do
+  cat(sprintf("Shard %d/%d: no proteins (only %d total)\n", SHARD_INDEX, SHARD_COUNT, N_TOTAL_PROTEINS))
+  quit(save = "no", status = 0)
+}
 if (SHARD_COUNT > 1) {
   manifest <- manifest[seq(SHARD_INDEX, N_TOTAL_PROTEINS, by = SHARD_COUNT), ]
   cat(sprintf("Shard %d/%d: %d of %d proteins\n", SHARD_INDEX, SHARD_COUNT, nrow(manifest), N_TOTAL_PROTEINS))
@@ -212,7 +217,7 @@ get_ld_matrix <- function(rsids, effect_allele, other_allele) {
   writeLines(unique(rsids), paste0(tmp, ".snplist"))
   suppressWarnings(system2(PLINK_BIN,
     c("--bfile", LD_BFILE, "--extract", paste0(tmp, ".snplist"),
-      "--r", "square", "--make-just-bim", "--out", tmp),
+      "--r", "square", "--make-just-bim", "--memory", "2000", "--threads", "1", "--out", tmp),
     stdout = FALSE, stderr = FALSE))
   bim_path <- paste0(tmp, ".bim"); ld_path <- paste0(tmp, ".ld")
   on.exit(unlink(paste0(tmp, c(".snplist", ".bim", ".ld", ".fam", ".log", ".nosex"))), add = TRUE)
@@ -235,6 +240,29 @@ get_ld_matrix <- function(rsids, effect_allele, other_allele) {
   list(rsid = bim$rsid, R = R_aligned)
 }
 
+# r^2 of every SNP with the top SNP only, in reference-panel order, keeping the
+# same allele-matched SNPs get_ld_matrix() would. Avoids building the full
+# n x n matrix for a whole window, which exhausted memory/disk on large runs.
+get_r2_with_top <- function(lead_rsid, rsids, effect_allele, other_allele) {
+  tmp <- tempfile()
+  writeLines(unique(rsids), paste0(tmp, ".snplist"))
+  on.exit(unlink(paste0(tmp, c(".snplist", ".bim", ".ld", ".fam", ".log", ".nosex"))), add = TRUE)
+  suppressWarnings(system2(PLINK_BIN,
+    c("--bfile", LD_BFILE, "--extract", paste0(tmp, ".snplist"), "--memory", "2000", "--threads", "1",
+      "--r2", "--ld-snp", lead_rsid, "--ld-window-kb", "100000",
+      "--ld-window", "9999999", "--ld-window-r2", "0", "--make-just-bim", "--out", tmp),
+    stdout = FALSE, stderr = FALSE))
+  bim_path <- paste0(tmp, ".bim"); ld_path <- paste0(tmp, ".ld")
+  if (!file.exists(bim_path) || !file.exists(ld_path)) return(NULL)
+  bim <- fread(bim_path, header = FALSE, col.names = c("chr", "rsid", "cm", "pos", "a1", "a2"))
+  if (anyDuplicated(bim$rsid)) bim <- bim[!duplicated(bim$rsid), ]
+  idx <- match(bim$rsid, rsids)
+  bim <- bim[which(bim$a1 == effect_allele[idx] | bim$a1 == other_allele[idx]), ]
+  if (nrow(bim) < 2) return(NULL)
+  ld <- fread(ld_path)
+  data.frame(rsid = bim$rsid, r2 = ld$R2[match(bim$rsid, ld$SNP_B)])
+}
+
 run_heidi <- function(d, lead_rsid, symbol) {
   empty <- list(pvalue = NA_real_, nsnp = NA_integer_, plot_data = NULL)
   top_row <- d[d$rsid == lead_rsid, ][1, ]
@@ -246,12 +274,11 @@ run_heidi <- function(d, lead_rsid, symbol) {
 
   # first pass: r2 of every candidate SNP vs top, to select the HEIDI SNP set
   all_rsids <- c(lead_rsid, pool$rsid)
-  ld0 <- get_ld_matrix(all_rsids, c(top_row$effect_allele, pool$effect_allele),
-                        c(top_row$other_allele, pool$other_allele))
+  ld0 <- get_r2_with_top(lead_rsid, all_rsids, c(top_row$effect_allele, pool$effect_allele),
+                          c(top_row$other_allele, pool$other_allele))
   if (is.null(ld0) || !(lead_rsid %in% ld0$rsid)) return(empty)
-  top_i0 <- which(ld0$rsid == lead_rsid)
-  r2_top <- ld0$R[top_i0, ]^2
-  eligible <- ld0$rsid[ld0$rsid != lead_rsid & r2_top >= HEIDI_R2_MIN & r2_top <= HEIDI_R2_MAX]
+  eligible <- ld0$rsid[ld0$rsid != lead_rsid & !is.na(ld0$r2) &
+                         ld0$r2 >= HEIDI_R2_MIN & ld0$r2 <= HEIDI_R2_MAX]
   if (length(eligible) < HEIDI_MIN_SNP - 1) return(empty)
 
   elig_d <- pool[pool$rsid %in% eligible, ]
@@ -341,7 +368,7 @@ get_ld_r2_to_lead <- function(rsids, lead_rsid) {
   writeLines(unique(c(lead_rsid, rsids)), paste0(tmp, ".snplist"))
   suppressWarnings(system2(PLINK_BIN,
     c("--bfile", LD_BFILE, "--extract", paste0(tmp, ".snplist"),
-      "--r2", "--ld-snp", lead_rsid, "--ld-window-kb", "5000",
+      "--memory", "2000", "--threads", "1", "--r2", "--ld-snp", lead_rsid, "--ld-window-kb", "5000",
       "--ld-window", "999999", "--ld-window-r2", "0", "--out", tmp),
     stdout = FALSE, stderr = FALSE))
   ld_path <- paste0(tmp, ".ld")
@@ -587,20 +614,28 @@ ivw$method <- ifelse(ivw$method == "Inverse variance weighted", "IVW", "WR")  # 
 # (materialized just below) so downstream readers always see the same schema.
 # (This used to kill 16/20 shards of a 113-protein run - see
 # gscan_cigarettesperday, 2026-09.)
+# mr()'s id.exposure/id.outcome swap with DIRECTION (see run_mr(): forward
+# puts the protein in id.exposure, reverse puts it in id.outcome instead) -
+# coloc_df/heidi_df are always keyed by protein_id regardless of direction, so
+# the merge key here must follow DIRECTION or every row silently fails to
+# match (found live: a 211-protein reverse run produced a 0-row summary_table
+# because every row's id.exposure was the constant outcome trait ID, not the
+# protein - the underlying coloc/MR/HEIDI all computed fine).
+mr_protein_col <- if (DIRECTION == "forward") "id.exposure" else "id.outcome"
 if (is.null(coloc_df) || ncol(coloc_df) == 0) {
   summary_df <- data.table()
 } else {
-  summary_df <- merge(ivw, coloc_df, by.x = "id.exposure", by.y = "protein_id")
+  summary_df <- merge(ivw, coloc_df, by.x = mr_protein_col, by.y = "protein_id")
 }
 summary_cols <- c("hgnc_symbol.x", "method", "nsnp", "b", "se", "pval",
                    "p_bonferroni_threshold", "PP.H4.abf", "PP.H3.abf",
                    "heidi_pvalue", "heidi_nsnp")
 if (ncol(summary_df) > 0) {
-  summary_df <- merge(summary_df, heidi_df, by.x = "id.exposure", by.y = "protein_id", all.x = TRUE)
+  summary_df <- merge(summary_df, heidi_df, by.x = mr_protein_col, by.y = "protein_id", all.x = TRUE)
   if (!is.null(WINDOW_SIZES) && length(featured_rows) > 0) {
     # (featured_windows.csv itself is written in the window-sweep block above)
     summary_df <- merge(summary_df, rbindlist(featured_rows, fill = TRUE)[, .(protein_id, featured_window_bp, is_primary_window)],
-                         by.x = "id.exposure", by.y = "protein_id", all.x = TRUE)
+                         by.x = mr_protein_col, by.y = "protein_id", all.x = TRUE)
     summary_cols <- c(summary_cols, "featured_window_bp", "is_primary_window")
   }
   summary_df$PP.H4.abf <- as.numeric(summary_df$PP.H4.abf)
@@ -618,14 +653,14 @@ if (ncol(summary_df) > 0) {
 # table) but IS still read off summary_df below (hits_final's filter/print/
 # fwrite all reference it), so the empty-fallback needs it too, not just
 # summary_cols, or those steps hit the exact same "columns not found" bug.
-empty_cols <- union("id.exposure", summary_cols)
+empty_cols <- union(mr_protein_col, summary_cols)
 if (ncol(summary_df) == 0) summary_df <- setNames(data.table(matrix(nrow = 0, ncol = length(empty_cols))), empty_cols)
 fwrite(summary_df[, ..summary_cols], file.path(RESULTS_DIR, "summary_table.csv"))
 
 hits_final <- summary_df[summary_df$PP.H4.abf > COLOC_PP4_CUT & summary_df$pval < (0.05 / n_prot), ]
 cat(sprintf("\n=== coloc+MR hits (PP4>%.2f AND MR p<Bonferroni) ===\n", COLOC_PP4_CUT))
 if (ncol(hits_final) > 0) {
-  print(hits_final[, c("id.exposure", "hgnc_symbol.x", "PP.H4.abf", "nsnp", "b", "se", "pval", "heidi_pvalue")])
+  print(hits_final[, c(mr_protein_col, "hgnc_symbol.x", "PP.H4.abf", "nsnp", "b", "se", "pval", "heidi_pvalue")])
 } else {
   cat("(none)\n")
 }

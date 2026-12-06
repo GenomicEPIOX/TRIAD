@@ -3,7 +3,7 @@
 For each candidate protein (from a find_overlaps.py-style candidates CSV,
 restricted to proteins actually loaded in `assoc`), pull its cis-window pQTL
 summary stats and the matching cis-eQTL summary stats for the same gene from
-a GTEx tissue database, harmonize by rsid, and write one merged CSV per
+a GTEx tissue, harmonize by rsid, and write one merged CSV per
 protein under db/eqtl_mr_inputs/<tissue>/<protein_id_safe>.csv for
 run_pqtl_eqtl_coloc.R to test whether the pQTL and eQTL signals share a
 causal variant (i.e. is the protein-level association transcriptionally
@@ -15,10 +15,8 @@ hg19), both sides here are hg38 - `assoc`'s pos38 and GTEx v8's own `pos` -
 so there's no build-conversion step and no risk of gotcha #11's coordinate
 mismatch (see docs/gscan_coloc_mr_pipeline.md).
 
-GTEx tissue databases live at /Volumes/Duckdbs/GTEX_duckdb/<Tissue>.duckdb
-(one file per tissue, ~8-31GB each, already indexed on gene_id/rsid/chr+pos -
-attached read-only into the same DuckDB connection as the catalog, not
-copied).
+GTEx data is read from the Parquet layout built by build_gtex_parquet.py,
+through gtex_store.py.
 
 Usage:
     python3 scripts/prepare_eqtl_inputs.py --tissue Prostate \\
@@ -26,14 +24,17 @@ Usage:
 """
 import argparse
 import re
+import sys
 from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).parent))
+import gtex_store  # noqa: E402
+
 CATALOG_PATH = "/Users/josh/.ukbppp/catalog.duckdb"
-GTEX_DIR = Path("/Volumes/Duckdbs/GTEX_duckdb")
 
 
 def safe_name(protein_id: str) -> str:
@@ -69,7 +70,7 @@ def harmonize(exp: pd.DataFrame, eqtl: pd.DataFrame) -> pd.DataFrame:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tissue", required=True,
-                     help="GTEx tissue name, matching <tissue>.duckdb under " + str(GTEX_DIR))
+                     help="GTEx tissue name (list them: gtex_store.py --list)")
     ap.add_argument("--candidates-csv", required=True,
                      help="output of find_overlaps.py (or any CSV with a protein_id column)")
     ap.add_argument("--cis-window-bp", type=int, default=150_000,
@@ -80,23 +81,12 @@ def main():
     args = ap.parse_args()
     out_dir = Path(args.out_dir) if args.out_dir else Path(f"/Volumes/Elements/protein_PPP/db/eqtl_mr_inputs/{args.tissue}")
 
-    gtex_path = GTEX_DIR / f"{args.tissue}.duckdb"
-    if not gtex_path.exists():
-        available = sorted(p.stem for p in GTEX_DIR.glob("*.duckdb"))
-        raise SystemExit(f"No GTEx database for tissue '{args.tissue}' at {gtex_path}\n"
-                          f"Available tissues: {available}")
+    gtex_store.check_tissue(args.tissue)
 
     con = duckdb.connect(CATALOG_PATH, read_only=True)
-    con.sql(f"ATTACH '{gtex_path}' AS gtex (READ_ONLY)")
 
-    # GTEx's eqtls table has no direct sample-size column, but N is a
-    # tissue-wide constant (the same donor set is tested for every gene) and
-    # is exactly recoverable from ma_count = round(2 * N * maf) on any row -
-    # verified against GTEx v8's published per-tissue N (Whole_Blood=670,
-    # Testis=322, Prostate=221, all recovered exactly this way).
-    n_sample = con.sql("SELECT maf, ma_count FROM gtex.eqtls WHERE maf > 0.05 USING SAMPLE 2000").df()
-    tissue_n = int(round((n_sample["ma_count"] / (2 * n_sample["maf"])).median()))
-    print(f"Derived N={tissue_n} for GTEx tissue '{args.tissue}' from ma_count/(2*maf)")
+    tissue_n = gtex_store.sample_size(args.tissue)
+    print(f"N={tissue_n} for GTEx tissue '{args.tissue}'")
 
     candidates = pd.read_csv(args.candidates_csv)
     loaded = set(con.sql("SELECT DISTINCT protein_id FROM sig_hits").df()["protein_id"])
@@ -117,12 +107,11 @@ def main():
         chrom, start, end, symbol = gene
         lo, hi = start - args.cis_window_bp, end + args.cis_window_bp
 
-        gene_row = con.sql(f"SELECT gene_id FROM gtex.genes WHERE gene_name = '{symbol}'").fetchone()
-        if gene_row is None:
-            print(f"{protein_id} ({symbol}): no matching GTEx gene_id for symbol '{symbol}' - skipped")
+        gtex_gene_id = gtex_store.gene_id_for_symbol(args.tissue, symbol, chrom)
+        if gtex_gene_id is None:
+            print(f"{protein_id} ({symbol}): gene not tested in {args.tissue} (autosomes only) - skipped")
             n_no_gene += 1
             continue
-        gtex_gene_id = gene_row[0]
 
         exp = con.sql(f"""
             SELECT rsid, pos38, ref, alt, af_alt AS af, beta, se, log10p, n
@@ -136,8 +125,9 @@ def main():
 
         eqtl = con.sql(f"""
             SELECT rsid, pos AS pos38, ref, alt, maf, slope, slope_se, pval_nominal
-            FROM gtex.eqtls WHERE gene_id = '{gtex_gene_id}'
-              AND chr = 'chr{chrom}' AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            FROM {gtex_store.eqtl_source(args.tissue, chrom)} WHERE gene_id = '{gtex_gene_id}'
+              AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            ORDER BY pos, ref, alt
         """).df()
         if eqtl.empty:
             print(f"{protein_id} ({symbol}): 0 GTEx {args.tissue} eQTL variants in cis window - skipped")

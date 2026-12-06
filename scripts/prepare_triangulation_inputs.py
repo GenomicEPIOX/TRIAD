@@ -28,14 +28,17 @@ Usage:
 """
 import argparse
 import re
+import sys
 from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).parent))
+import gtex_store  # noqa: E402
+
 CATALOG_PATH = "/Users/josh/.ukbppp/catalog.duckdb"
-GTEX_DIR = Path("/Volumes/Duckdbs/GTEX_duckdb")
 
 
 def safe_name(protein_id: str) -> str:
@@ -75,7 +78,7 @@ def harmonize_three(exp: pd.DataFrame, eqtl: pd.DataFrame, outc: pd.DataFrame) -
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trait-view", required=True, help="outcome catalog view name, e.g. prostate_cancer_gcst90274714")
-    ap.add_argument("--tissue", required=True, help="GTEx tissue name, matching <tissue>.duckdb")
+    ap.add_argument("--tissue", required=True, help="GTEx tissue name (list them: gtex_store.py --list)")
     ap.add_argument("--candidates-csv", required=True)
     ap.add_argument("--cis-window-bp", type=int, default=150_000)
     ap.add_argument("--out-dir", default=None, help="default: db/triangulation_inputs/<trait-view>_<tissue>")
@@ -83,16 +86,12 @@ def main():
     out_dir = Path(args.out_dir) if args.out_dir else \
         Path(f"/Volumes/Elements/protein_PPP/db/triangulation_inputs/{args.trait_view}_{args.tissue}")
 
-    gtex_path = GTEX_DIR / f"{args.tissue}.duckdb"
-    if not gtex_path.exists():
-        raise SystemExit(f"No GTEx database for tissue '{args.tissue}' at {gtex_path}")
+    gtex_store.check_tissue(args.tissue)
 
     con = duckdb.connect(CATALOG_PATH, read_only=True)
-    con.sql(f"ATTACH '{gtex_path}' AS gtex (READ_ONLY)")
 
-    n_sample = con.sql("SELECT maf, ma_count FROM gtex.eqtls WHERE maf > 0.05 USING SAMPLE 2000").df()
-    tissue_n = int(round((n_sample["ma_count"] / (2 * n_sample["maf"])).median()))
-    print(f"Derived N={tissue_n} for GTEx tissue '{args.tissue}'")
+    tissue_n = gtex_store.sample_size(args.tissue)
+    print(f"N={tissue_n} for GTEx tissue '{args.tissue}'")
 
     candidates = pd.read_csv(args.candidates_csv)
     loaded = set(con.sql("SELECT DISTINCT protein_id FROM sig_hits").df()["protein_id"])
@@ -109,12 +108,11 @@ def main():
         chrom, start, end, symbol = gene
         lo, hi = start - args.cis_window_bp, end + args.cis_window_bp
 
-        gene_row = con.sql(f"SELECT gene_id FROM gtex.genes WHERE gene_name = '{symbol}'").fetchone()
-        if gene_row is None:
-            print(f"{protein_id} ({symbol}): no matching GTEx gene_id - skipped")
+        gtex_gene_id = gtex_store.gene_id_for_symbol(args.tissue, symbol, chrom)
+        if gtex_gene_id is None:
+            print(f"{protein_id} ({symbol}): gene not tested in {args.tissue} (autosomes only) - skipped")
             counts["no_gene"] += 1
             continue
-        gtex_gene_id = gene_row[0]
 
         exp = con.sql(f"""
             SELECT rsid, pos38, ref AS ref_p, alt AS alt_p, af_alt AS af_p,
@@ -130,8 +128,9 @@ def main():
         eqtl = con.sql(f"""
             SELECT rsid, ref AS ref_e, alt AS alt_e, maf AS maf_e,
                    slope AS beta_e, slope_se AS se_e, pval_nominal AS pval_e
-            FROM gtex.eqtls WHERE gene_id = '{gtex_gene_id}'
-              AND chr = 'chr{chrom}' AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            FROM {gtex_store.eqtl_source(args.tissue, chrom)} WHERE gene_id = '{gtex_gene_id}'
+              AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            ORDER BY pos, ref, alt
         """).df()
         if eqtl.empty:
             print(f"{protein_id} ({symbol}): 0 GTEx {args.tissue} eQTL variants in cis window - skipped")

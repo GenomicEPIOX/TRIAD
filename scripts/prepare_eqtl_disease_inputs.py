@@ -19,14 +19,17 @@ Usage:
 """
 import argparse
 import re
+import sys
 from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).parent))
+import gtex_store  # noqa: E402
+
 CATALOG_PATH = "/Users/josh/.ukbppp/catalog.duckdb"
-GTEX_DIR = Path("/Volumes/Duckdbs/GTEX_duckdb")
 
 
 def safe_name(gene_id: str, symbol: str) -> str:
@@ -72,16 +75,12 @@ def main():
     out_dir = Path(args.out_dir) if args.out_dir else \
         Path(f"/Volumes/Elements/protein_PPP/db/eqtl_disease_inputs/{args.trait_view}_{args.tissue}")
 
-    gtex_path = GTEX_DIR / f"{args.tissue}.duckdb"
-    if not gtex_path.exists():
-        raise SystemExit(f"No GTEx database for tissue '{args.tissue}' at {gtex_path}")
+    gtex_store.check_tissue(args.tissue)
 
     con = duckdb.connect(CATALOG_PATH, read_only=True)
-    con.sql(f"ATTACH '{gtex_path}' AS gtex (READ_ONLY)")
 
-    n_sample = con.sql("SELECT maf, ma_count FROM gtex.eqtls WHERE maf > 0.05 USING SAMPLE 2000").df()
-    tissue_n = int(round((n_sample["ma_count"] / (2 * n_sample["maf"])).median()))
-    print(f"Derived N={tissue_n} for GTEx tissue '{args.tissue}'")
+    tissue_n = gtex_store.sample_size(args.tissue)
+    print(f"N={tissue_n} for GTEx tissue '{args.tissue}'")
 
     candidates = pd.read_csv(args.candidates_csv).drop_duplicates("gene_id")
     print(f"{len(candidates)} candidate genes to extract")
@@ -96,8 +95,9 @@ def main():
         eqtl = con.sql(f"""
             SELECT rsid, pos AS pos38, ref AS ref_e, alt AS alt_e, maf AS maf_eqtl,
                    slope AS beta_eqtl, slope_se AS se_eqtl, pval_nominal AS pval_eqtl
-            FROM gtex.eqtls WHERE gene_id = '{gene_id}'
-              AND chr = 'chr{chrom}' AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            FROM {gtex_store.eqtl_source(args.tissue, chrom)} WHERE gene_id = '{gene_id}'
+              AND pos BETWEEN {lo} AND {hi} AND rsid IS NOT NULL
+            ORDER BY pos, ref, alt
         """).df()
         if eqtl.empty:
             print(f"{symbol} ({gene_id}): 0 eQTL variants in cis window - skipped")
