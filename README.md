@@ -51,9 +51,12 @@ resuming from partially-completed runs.
   once into the Parquet layout the pipeline reads (about 4 GB per tissue; about 3 minutes per
   tissue; layout in `docs/gscan_coloc_mr_pipeline.md`). Set `GTEX_PARQUET_DIR` to point at the
   result. Adding a tissue later is: drop its file in the raw folder and rerun the build script.
-- Outcome GWAS summary stats (disease or continuous trait), harmonized to hg19 `pos19` (the
-  pipeline derives comparison windows from the exposure's own observed position range to avoid
-  build-mismatch bugs — see `docs/gscan_coloc_mr_pipeline.md`).
+- Outcome GWAS summary stats (disease or continuous trait) in hg19 or hg38. Tell the loader which
+  (`build_gwas_parquet.py --build hg19|hg38`); it fills in both `pos19` and `pos38` by looking up
+  each rsID in the variant map, so rows without an rsID have no position in the other build. The
+  pQTL and GTEx data are hg38. The coloc stage windows the pQTL in hg38 and takes the outcome
+  window from the pQTL's own converted hg19 positions, so that stage never applies a window across
+  builds (see gotcha 11 in `docs/gscan_coloc_mr_pipeline.md`).
 - A PLINK-compatible LD reference panel matching your GWAS population, for the HEIDI test and
   LD-colored regional plots.
 
@@ -91,8 +94,11 @@ python3 scripts/gtex_store.py --list              # tissue names and sample size
 Key flags: `--skip-overlaps` / `--skip-coloc-mr` / `--skip-eqtl` to resume a partially-completed
 run without redoing finished stages; `--tissues` to choose the eQTL tissues (see above);
 `--eqtl-disease` to also run the standalone genome-wide eQTL comparison on those tissues
-(`--eqtl-disease-tissue <list>` gives it a different list); `--skip-eqtl-disease-existing` to
-skip any standalone eQTL tissue whose results already exist on disk. Tissue names are checked
+(`--eqtl-disease-tissue <list>` gives it a different list; `--eqtl-disease-only` runs just that scan and
+produces just its report); `--skip-eqtl-disease-existing` to
+skip any standalone eQTL tissue whose results already exist on disk.
+`--finemap` (every genome-wide-significant locus of the trait) or `--finemap-region 11:113073031-114073031:DRD2` (named hg38 regions) adds
+SuSiE-RSS fine-mapping with credible sets, `--finemap-only` runs just that; see the fine-mapping section of the pipeline doc. Tissue names are checked
 before anything runs, so a typo stops the run immediately. Re-running a trait overwrites its
 earlier reports. See `scripts/run_full_pipeline.sh` for the full flag
 list and `docs/gscan_coloc_mr_pipeline.md` for a detailed methods write-up (HEIDI test internals,

@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-07 — fine-mapping step (`--finemap`, `--finemap-region`, `--finemap-only`)
+
+**Added**
+- Statistical fine-mapping of any trait's loci: SuSiE-RSS credible sets (1000G EUR LD) plus the
+  single-causal-variant ABF as a cross-check, with per-locus plots, gene annotation of each credible
+  set, and one PDF (added to the combined report when run alongside the other steps).
+  New scripts: `prepare_finemap_inputs.py`, `run_finemap.R`, `generate_finemap_report.py`.
+- Every locus reports an LD/z-score consistency measure and whether SuSiE converged; loci that fail
+  are labelled `UNRELIABLE` rather than reported as results.
+- Variants with much lower per-variant N than the rest of the locus are dropped: in the AUD DRD2
+  test they made z-scores disagree with the reference LD and produced single-variant credible sets
+  with PIP 1.0 at p = 0.0004.
+- Credible sets whose best variant has marginal p > 1e-4 are flagged and not counted: next to a very
+  strong signal (AUD ADH1B, p = 1.8e-204) SuSiE invented single-variant "secondary signals" at
+  variants with p = 0.98. A locus that uses every allowed signal is labelled `UNRELIABLE`.
+
+## 2026-12-06 — genome-build fix in the overlap screen; `--eqtl-disease-only`
+
+**Fixed**
+- `find_overlaps.py` compared the trait's hg19 `pos19` with the protein table's hg38 gene
+  coordinates. Where the builds differ by hundreds of kb to a few Mb this missed proteins
+  (e.g. ADH4 for AUD, RNF43 and SMAD2 for prostate cancer) and picked others that were far away.
+  It now uses `pos38`; significant SNPs with no `pos38` are skipped and counted. The output column
+  is now `trait_pos38`. Candidate lists made before this date should be regenerated, and proteins
+  newly listed need the coloc step. The coloc stage itself was not affected.
+
+**Added**
+- `run_full_pipeline.sh --eqtl-disease-only`: runs only the standalone eQTL-vs-disease steps and
+  produces just that report.
+
 ## 2026-12-06 — eQTL data moved to Parquet; `--tissues` option
 
 **Changed**

@@ -865,6 +865,58 @@ checked traits). Rerun them without `--skip-eqtl-disease-existing`. Protein
 screens and protein colocalisation inputs were unaffected: they gave identical
 results from both sources.
 
+## Fine-mapping
+
+Colocalisation says two traits share a signal; fine-mapping asks which *variants* carry it. The
+step is opt-in and works on any trait view, independent of the coloc/MR steps:
+
+```bash
+# every independent genome-wide-significant locus of the trait
+bash scripts/run_full_pipeline.sh --trait-view aud_eur_aug2023 --outcome-label "Alcohol Use Disorder" \
+  --outcome-type cc --outcome-case-fraction 0.0808 --finemap --finemap-only
+# one named region (hg38, CHR:START-END[:LABEL]); alone it fine-maps only that region
+bash scripts/run_full_pipeline.sh ... --finemap-region 11:113073031-114073031:DRD2 --finemap-only
+```
+
+Without `--finemap-only` the step runs before the other steps and its report becomes a section of
+the combined PDF. Three scripts: `prepare_finemap_inputs.py` (regional stats per locus; loci are the
+trait's own genome-wide-significant SNPs collapsed by 1 Mb on hg38, window +/-500 kb),
+`run_finemap.R` (sharded) and `generate_finemap_report.py` (merge, gene annotation, PDF).
+Results: `db/results/<trait>_finemap/` (or `_finemap_regions/`) with `pip_table.csv` (every variant),
+`credible_sets.csv` and `credible_sets_annotated.csv`, `locus_summary.csv`, `plots/`, `finemap_report.pdf`.
+
+**Methods.** SuSiE-RSS (several independent signals; 95% credible sets, purity r >= 0.5) using LD
+from the 1000G EUR reference (`ld_reference/EUR`, 503 samples), plus the single-causal-variant ABF
+from `coloc::finemap.abf` as a cross-check (it is only valid where SuSiE finds one signal). Case-control
+traits use effective N = 4 N s (1-s).
+
+**Filters and checks - read before trusting a result.**
+- **Variants with much lower per-variant N than the locus (below 90% of the 95th percentile) are dropped.**
+  In a meta-analysis they have z-scores that do not match the reference LD. On the AUD DRD2 locus,
+  keeping them gave an LD/z inconsistency `s` of 0.50 and nonsense output (four credible sets of one
+  variant each with PIP 1.0, one at p = 0.0004, no convergence); dropping them (40% of the variants)
+  gave `s` = 0.01, convergence and four credible sets of 4, 24, 5 and 111 variants.
+- Every locus reports `s_rss` (0 = z-scores agree with the LD, 1 = they do not) and whether SuSiE
+  converged. Loci with `s` > 0.2 or no convergence are labelled `UNRELIABLE` in `locus_summary.csv`,
+  their plots and their credible-set rows; do not interpret them.
+- **Credible sets whose best variant has marginal p > 1e-4 are flagged `marginal_support = FALSE` and not
+  counted.** Next to a very strong signal, imperfect reference LD makes SuSiE invent "secondary
+  signals" at variants with no association of their own: at the ADH1B locus of the AUD GWAS (lead
+  p = 1.8e-204) it reported single-variant sets with PIP ~1.0 at p = 0.98, 0.22 and 0.005. A genuine
+  independent signal can be hidden by a stronger neighbour, so the flag is a warning, not proof; the
+  threshold is `--min-set-p` in `run_finemap.R`. A locus where SuSiE uses every allowed signal
+  (L = 10) is labelled `UNRELIABLE`.
+- Only SNVs with MAF >= 0.5% are used, strand-ambiguous palindromes (EAF within 0.08 of 0.5) are
+  dropped, and variants absent from the reference are dropped. **A causal variant that is not in the
+  reference or was filtered out cannot be found**, and PIPs are conditional on the causal variant being
+  in the data.
+- LD comes from 503 Europeans, not from the GWAS cohort. Large, multi-ancestry or admixed
+  cohorts will match poorly; check `s_rss`.
+- A credible set says which variants carry a signal, not which gene it acts on. The report lists the
+  genes whose start site lies inside each set and the gene nearest the lead variant, as pointers only.
+- Loci with more than 9,000 usable variants are skipped (dense LD matrix). Narrow the region, or call
+  `run_finemap.R` directly with a higher `--maf-min` (not exposed in `run_full_pipeline.sh`).
+
 ## Scaling up
 
 All 2940 proteins are loaded, so a new trait needs no further pQTL loading: the
@@ -901,6 +953,7 @@ protein_PPP/
 │   ├── run_coloc_mr.R            --input-dir ...           # step 5
 │   ├── generate_report_pdf.py    --trait-view <name>       # step 6 (PDF report)
 │   ├── run_full_pipeline.sh                                # everything below in one command, one combined PDF
+│   ├── prepare_finemap_inputs.py, run_finemap.R, generate_finemap_report.py   # fine-mapping (--finemap)
 │   ├── gtex_store.py                                       # the only reader of eQTL Parquet; --list, --resolve
 │   ├── build_gtex_parquet.py                               # raw GTEx allpairs -> Parquet (adds tissues)
 │   ├── screen_eqtl_tissues.py                              # which tissues have eQTL evidence per protein

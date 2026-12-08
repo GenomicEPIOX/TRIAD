@@ -39,6 +39,19 @@
 # eQTL data is read from $GTEX_PARQUET_DIR (default in scripts/gtex_store.py).
 #   --eqtl-disease               run steps 7-8 on the --tissues selection
 #   --eqtl-disease-tissue LIST   run steps 7-8 on a different list instead
+#   --eqtl-disease-only          run ONLY steps 7-8 (skips the protein steps 1-6 and the
+#                                combined merge); the one PDF is the standalone
+#                                eQTL-vs-disease report. Implies --eqtl-disease.
+#
+# Optional fine-mapping (opt-in; independent of the coloc/MR steps, works for any trait view):
+#   prepare_finemap_inputs.py + sharded run_finemap.R + generate_finemap_report.py -
+#   SuSiE-RSS credible sets (1000G EUR LD) and single-variant ABF for each locus, one PDF.
+#   --finemap                    fine-map every independent genome-wide-significant locus of the trait
+#   --finemap-region SPEC        fine-map specific hg38 regions: CHR:START-END[:LABEL], comma-separated,
+#                                e.g. 11:113073031-114073031:DRD2. Alone, it fine-maps ONLY those regions;
+#                                with --finemap, it adds them to the automatic loci.
+#   --finemap-only               run only fine-mapping, nothing else (needs --finemap and/or --finemap-region)
+#   Case-control traits use effective N = 4*N*s*(1-s) from --outcome-case-fraction.
 #
 # Final step, always: merge_reports.py concatenates every report actually
 # produced (1, 2, or 3 of them depending on --skip-eqtl / --eqtl-disease-tissue)
@@ -93,9 +106,13 @@ SKIP_OVERLAPS=0
 SKIP_COLOC_MR=0
 SKIP_EQTL=0
 EQTL_DISEASE=0
+EQTL_DISEASE_ONLY=0
 EQTL_DISEASE_TISSUE=""
 EQTL_DISEASE_WINDOW_BP=150000
 SKIP_EQTL_DISEASE_EXISTING=0
+FINEMAP=0
+FINEMAP_REGION=""
+FINEMAP_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -111,9 +128,13 @@ while [ $# -gt 0 ]; do
     --skip-coloc-mr) SKIP_COLOC_MR=1; shift ;;
     --skip-eqtl) SKIP_EQTL=1; shift ;;
     --eqtl-disease) EQTL_DISEASE=1; shift ;;
+    --eqtl-disease-only) EQTL_DISEASE=1; EQTL_DISEASE_ONLY=1; shift ;;
     --eqtl-disease-tissue) EQTL_DISEASE_TISSUE="$2"; shift 2 ;;
     --eqtl-disease-window-bp) EQTL_DISEASE_WINDOW_BP="$2"; shift 2 ;;
     --skip-eqtl-disease-existing) SKIP_EQTL_DISEASE_EXISTING=1; shift ;;
+    --finemap) FINEMAP=1; shift ;;
+    --finemap-region) FINEMAP_REGION="$2"; shift 2 ;;
+    --finemap-only) FINEMAP_ONLY=1; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -123,13 +144,21 @@ if [ -z "$TRAIT_VIEW" ] || [ -z "$OUTCOME_LABEL" ]; then
   echo "Error: --trait-view and --outcome-label are required (--help for usage)" >&2
   exit 1
 fi
+if [ "$EQTL_DISEASE_ONLY" = "1" ] && [ "$SKIP_EQTL" = "1" ]; then
+  echo "Error: --eqtl-disease-only and --skip-eqtl contradict each other" >&2
+  exit 1
+fi
+if [ "$FINEMAP_ONLY" = "1" ] && [ "$FINEMAP" = "0" ] && [ -z "$FINEMAP_REGION" ]; then
+  echo "Error: --finemap-only needs --finemap and/or --finemap-region" >&2
+  exit 1
+fi
 if [ "$OUTCOME_TYPE" = "cc" ] && [ -z "$OUTCOME_CASE_FRACTION" ]; then
   echo "Error: --outcome-type cc requires --outcome-case-fraction" >&2
   exit 1
 fi
 
 # Check the tissue names now (before cd, so a relative @file works), not hours in
-if [ "$SKIP_EQTL" = "0" ]; then
+if [ "$SKIP_EQTL" = "0" ] && [ "$FINEMAP_ONLY" = "0" ]; then
   TISSUES=$(python3 "$SCRIPT_DIR/gtex_store.py" --resolve "$TISSUES")
   if [ "$EQTL_DISEASE" = "1" ] && [ -z "$EQTL_DISEASE_TISSUE" ]; then EQTL_DISEASE_TISSUE="all"; fi
   if [ "$EQTL_DISEASE_TISSUE" = "all" ]; then
@@ -151,6 +180,43 @@ BYTISSUE_ROOT="db/results/${TRAIT_VIEW}_bytissue"
 
 OUTCOME_ARGS=(--outcome-name "$OUTCOME_LABEL" --outcome-id "$(echo "$TRAIT_VIEW" | tr '[:lower:]' '[:upper:]')" --outcome-type "$OUTCOME_TYPE")
 if [ "$OUTCOME_TYPE" = "cc" ]; then OUTCOME_ARGS+=(--outcome-case-fraction "$OUTCOME_CASE_FRACTION"); fi
+
+FINEMAP_REPORT=""
+if [ "$FINEMAP" = "1" ] || [ -n "$FINEMAP_REGION" ]; then
+  echo "=== fine-mapping (SuSiE-RSS + ABF) ==="
+  if [ "$FINEMAP" = "1" ]; then FM_SUFFIX="_finemap"; FM_AUTO_ARGS=(); else FM_SUFFIX="_finemap_regions"; FM_AUTO_ARGS=(--no-auto-loci); fi
+  FM_IN="db/finemap_inputs/${TRAIT_VIEW}${FM_SUFFIX}"
+  FM_OUT="db/results/${TRAIT_VIEW}${FM_SUFFIX}"
+  python3 scripts/prepare_finemap_inputs.py --trait-view "$TRAIT_VIEW" --out-dir "$FM_IN" \
+    ${FM_AUTO_ARGS[@]+"${FM_AUTO_ARGS[@]}"} ${FINEMAP_REGION:+--region "$FINEMAP_REGION"}
+  safe_rm_rf "$FM_OUT"
+  FM_SHARDS=$N_CORES; if [ "$FM_SHARDS" -gt 8 ]; then FM_SHARDS=8; fi   # each shard builds a dense LD matrix (up to ~0.7 GB)
+  pids=()
+  for i in $(seq 1 "$FM_SHARDS"); do
+    $R_ENV Rscript scripts/run_finemap.R --input-dir "$FM_IN" --results-dir "$FM_OUT" \
+      --outcome-type "$OUTCOME_TYPE" ${OUTCOME_CASE_FRACTION:+--outcome-case-fraction "$OUTCOME_CASE_FRACTION"} \
+      --shard-index "$i" --shard-count "$FM_SHARDS" > "/tmp/${TRAIT_VIEW}_finemap_shard_$i.log" 2>&1 &
+    pids+=($!)
+  done
+  fail=0
+  for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+  if [ "$fail" = "1" ]; then
+    echo "One or more fine-mapping shards failed - check /tmp/${TRAIT_VIEW}_finemap_shard_*.log" >&2
+    exit 1
+  fi
+  python3 scripts/generate_finemap_report.py --results-dir "$FM_OUT" --input-dir "$FM_IN" --trait-label "$OUTCOME_LABEL"
+  FINEMAP_REPORT="$FM_OUT/finemap_report.pdf"
+  if [ "$FINEMAP_ONLY" = "1" ]; then
+    echo ""
+    echo "=== DONE (--finemap-only) ==="
+    echo "fine-mapping report: $FINEMAP_REPORT"
+    exit 0
+  fi
+fi
+
+if [ "$EQTL_DISEASE_ONLY" = "1" ]; then
+  echo "=== --eqtl-disease-only: skipping the protein steps 1-6 ==="
+else
 
 echo "=== 1. find_overlaps.py ==="
 if [ "$SKIP_OVERLAPS" = "1" ] && [ -f "$CANDIDATES_CSV" ]; then
@@ -267,6 +333,8 @@ python3 scripts/generate_multitissue_report.py \
   --outcome-label "$OUTCOME_LABEL" \
   --out "$BYTISSUE_ROOT/multitissue_report.pdf"
 
+fi  # end of the protein steps (skipped by --eqtl-disease-only)
+
 EQTL_DISEASE_REPORT=""
 if [ -n "$EQTL_DISEASE_TISSUE" ]; then
   IFS=',' read -ra EQTL_TISSUE_LIST <<< "$EQTL_DISEASE_TISSUE"
@@ -344,6 +412,17 @@ PYEOF
   fi
 fi
 
+if [ "$EQTL_DISEASE_ONLY" = "1" ]; then
+  echo ""
+  echo "=== DONE (--eqtl-disease-only) ==="
+  if [ -n "$EQTL_DISEASE_REPORT" ]; then
+    echo "standalone eQTL-disease report: $EQTL_DISEASE_REPORT"
+  else
+    echo "No report was produced (no candidate gene had eQTL evidence in any selected tissue)"
+  fi
+  exit 0
+fi
+
 echo "=== 9. merge all reports into one combined PDF ==="
 COMBINED_PDF="db/results/${TRAIT_VIEW}_combined_report.pdf"
 MERGE_ARGS=(--out "$COMBINED_PDF" --title "$OUTCOME_LABEL - Combined Report"
@@ -351,6 +430,9 @@ MERGE_ARGS=(--out "$COMBINED_PDF" --title "$OUTCOME_LABEL - Combined Report"
   --section "Protein pQTL x eQTL x Disease (by tissue)" "$BYTISSUE_ROOT/multitissue_report.pdf")
 if [ -n "$EQTL_DISEASE_REPORT" ]; then
   MERGE_ARGS+=(--section "Standalone eQTL vs Disease (genome-wide, ${#EQTL_TISSUE_LIST[@]} tissue(s))" "$EQTL_DISEASE_REPORT")
+fi
+if [ -n "$FINEMAP_REPORT" ]; then
+  MERGE_ARGS+=(--section "Fine-mapping (SuSiE-RSS credible sets)" "$FINEMAP_REPORT")
 fi
 python3 scripts/merge_reports.py "${MERGE_ARGS[@]}"
 
@@ -361,4 +443,7 @@ echo "pQTL-disease report:                   $COLOC_RESULTS_DIR/report.pdf"
 echo "protein eQTL cross-tissue report:       $BYTISSUE_ROOT/multitissue_report.pdf"
 if [ -n "$EQTL_DISEASE_REPORT" ]; then
   echo "standalone eQTL-disease report:         $EQTL_DISEASE_REPORT"
+fi
+if [ -n "$FINEMAP_REPORT" ]; then
+  echo "fine-mapping report:                    $FINEMAP_REPORT"
 fi
